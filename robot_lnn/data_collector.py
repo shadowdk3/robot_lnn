@@ -9,7 +9,6 @@
     - Press Ctrl+C in the collector terminal to stop recording and automatically save ep_001.npz
 """
 
-# import math
 import time
 import numpy as np
 import rclpy

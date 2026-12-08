@@ -12,8 +12,8 @@ from ncps.torch import CfC
 from ncps.wirings import AutoNCP
 from torch.utils.data import DataLoader
 
-from dataset import EpisodeWindowDataset
-from model import ObstacleCfCModel
+from scripts.dataset import EpisodeWindowDataset
+from scripts.model import ObstacleCfCModel
 
 # gent the script directory
 SCRIPTS_DIR = Path(__file__).resolve().parent

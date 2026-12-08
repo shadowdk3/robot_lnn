@@ -1,5 +1,93 @@
 # robot_lnn
 
+This package records robot-navigation examples, trains a liquid neural network
+(LNN) to imitate velocity commands, and runs the trained model as a ROS 2 node.
+
+## Requirements
+
+- ROS 2 and a built workspace containing `robot_lnn`
+- A Python 3.12 environment with PyTorch, NumPy, and `ncps`
+- A checkpoint at `src/robot_lnn/models/cfc_odom_scan.pt`
+
+The installed ROS console script may use `/usr/bin/python3`, while PyTorch is
+installed in `~/ros2_venv`. In that setup, expose the virtual environment's
+packages to the ROS process with `PYTHONPATH`. Keep this command on one line:
+
+```bash
+export PYTHONPATH="/home/user/ros2_venv/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Source ROS, activate the environment, add `PYTHONPATH`, then source the
+workspace overlay. Replace `jazzy` if your ROS installation uses another
+distro:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/ros2_venv/bin/activate
+export PYTHONPATH="/home/user/ros2_venv/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+cd ~/turlebot3_ws
+source install/setup.bash
+```
+
+## What the LNN does
+
+The model is a Closed-form Continuous-time (CfC) recurrent neural network with
+AutoNCP sparse wiring. It processes sensor measurements over time using a
+hidden state, then predicts two velocity values:
+
+- `linear.x`: forward velocity in m/s
+- `angular.z`: yaw velocity in rad/s
+
+At each training sample, the input contains 21 values:
+
+```text
+[dt, odom_linear_velocity, odom_angular_velocity,
+ sector_0, sector_1, ..., sector_17]
+```
+
+The 18 LiDAR sectors contain normalized minimum distances. The training target
+is the recorded command:
+
+```text
+[cmd_linear_velocity, cmd_angular_velocity]
+```
+
+Training is supervised imitation learning: the model sees the sensor values
+and the command that was issued in that situation. The training script creates
+20-sample windows, runs them through the CfC model, compares its predictions
+with the recorded commands using Smooth L1 loss, and updates the weights with
+AdamW. The best validation checkpoint is saved.
+
+During controller inference, the node sends one sample at a time to the model
+and carries the CfC hidden state (`hx`) forward between timer ticks. The
+controller resets that state after a sensor timeout or a long control-loop
+pause.
+
+## Current controller and Nav2 relationship
+
+The `lnn_controller` node currently:
+
+- subscribes to `/scan` (`sensor_msgs/msg/LaserScan`) and `/odom`
+  (`nav_msgs/msg/Odometry`);
+- publishes `geometry_msgs/msg/TwistStamped` on `/cmd_vel`;
+- runs at 10 Hz by default;
+- loads `share/robot_lnn/models/cfc_odom_scan.pt`;
+- clips output velocities and stops when sensor data becomes stale or the
+  front obstacle guard is triggered.
+
+The model was trained using recorded `/cmd_vel` commands, including commands
+recorded while navigating with Nav2. However, the current 21 model inputs do
+**not** include a goal or planned path. The model may imitate the recorded
+behavior in similar situations, but it does not know which goal Nav2 is trying
+to reach and is not guaranteed to navigate to arbitrary goals.
+
+This node publishes velocity commands directly; it is not a Nav2 controller
+plugin and does not receive Nav2's planned path or manage `NavigateToPose`
+goals. Do not let Nav2, teleoperation, and this node publish competing
+commands to the same `/cmd_vel` topic. For goal-aware Nav2 integration, the
+training data and model inputs need path/goal information, and the LNN must be
+integrated as the controller (or otherwise coordinated with Nav2).
+
 ## How the model predicts robot speed
 The model learns which velocity a human operator used during previous situations.
 
@@ -152,3 +240,51 @@ The main saved files will be:
 runs/cfc_autoncp_best.pt
 runs/loss_curve.png
 ```
+
+## Run the controller
+
+Start the simulation or robot and confirm the required sensor topics are
+active. Ensure no other node is publishing competing commands to `/cmd_vel`.
+Then, in a terminal with ROS, the virtual environment, `PYTHONPATH`, and the
+workspace overlay sourced, run:
+
+```bash
+ros2 run robot_lnn lnn_controller
+```
+
+A successful checkpoint load looks like:
+
+```text
+[INFO] [LNN_controller]: Loaded cfc_odom_scan.pt on cuda @ 10.0 Hz
+```
+
+This confirms the checkpoint loaded and reports the selected device and
+control frequency; it does not by itself confirm that sensor topics are
+arriving or that the robot is moving.
+
+The controller accepts ROS parameters. For example, start with conservative
+limits in simulation and adjust them for the robot:
+
+```bash
+ros2 run robot_lnn lnn_controller --ros-args \
+  -p control_hz:=10.0 \
+  -p max_v:=0.15 \
+  -p max_w:=0.5 \
+  -p stop_dist:=0.22
+```
+
+Available parameters in the current controller:
+
+| Parameter | Default | Purpose |
+|---|---:|---|
+| `control_hz` | `10.0` | Inference and command publication rate |
+| `max_v` | `0.8` | Upper limit for forward linear velocity |
+| `max_w` | `1.0` | Absolute angular velocity limit |
+| `lidar_max_range` | `3.5` | LiDAR distance used for sector normalization |
+| `stop_dist` | `0.22` | Front-obstacle guard threshold in meters |
+| `sensor_timeout` | `0.5` | Age after which sensor data is treated as stale |
+| `cmd_frame_id` | `base_link` | `TwistStamped` command frame |
+
+The default speed limits are parameters, not validated safety ratings. Set
+limits appropriate for your platform and test in simulation before using a
+physical robot.

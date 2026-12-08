@@ -3,7 +3,7 @@ import torch.nn as nn
 from ncps.torch import CfC
 from ncps.wirings import AutoNCP
 import torch
-
+from pathlib import Path
 
 class CfCModelConfig(Protocol):
     in_features: int            # Number of input values per time step, default 21
@@ -95,3 +95,11 @@ class ObstacleCfCModel(nn.Module):
         # cmd_seq = robot control commands
         # next_hx = updated liquid-network state
         return cmd_seq, next_hx
+    
+def load_model(ckpt_path: Path, device: torch.device) -> tuple[ObstacleCfCModel, object]:
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    cfg = ckpt["config"]
+    model = ObstacleCfCModel(cfg).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+    return model, cfg

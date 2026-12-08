@@ -1,0 +1,203 @@
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+from nav_msgs.msg import Odometry
+from geometry_msgs.msg import TwistStamped
+
+from pathlib import Path
+from ament_index_python.packages import get_package_share_directory
+
+import torch
+import numpy as np
+import sys 
+
+# train.py serializes TrainConfig while running as the "__main__" module.
+# Register the equivalent class name here so older checkpoints can be loaded.
+from scripts.train import TrainConfig
+setattr(sys.modules["__main__"], "TrainConfig", TrainConfig)
+
+from scripts.model import ObstacleCfCModel, load_model
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+PKG_DIR = SCRIPTS_DIR.parent
+
+class LNNController(Node):
+    def __init__(self):
+        super().__init__("LNN_controller")
+        
+        # self.declare_parameter("ckpt_path", str(PKG_DIR / "runs" / "cfc_autoncp_best.pt"))
+        self.declare_parameter("control_hz", 10.0)
+        self.declare_parameter("max_v", 0.8)        # TurtleBot3 Burger safe cap (adjust to 0.26 for Waffle)
+        self.declare_parameter("max_w", 1.0)
+        self.declare_parameter("lidar_max_range", 3.5)
+        self.declare_parameter("stop_dist", 0.22)    # Emergency front stop threshold (m)
+        self.declare_parameter("sensor_timeout", 0.5)
+        self.declare_parameter("cmd_frame_id", "base_link")
+        
+        # ckpt_path = Path(self.get_parameter("ckpt_path").value)
+        self.control_hz = float(self.get_parameter("control_hz").value)
+        self.max_v = float(self.get_parameter("max_v").value)
+        self.max_w = float(self.get_parameter("max_w").value)
+        self.lidar_max_range = float(self.get_parameter("lidar_max_range").value)
+        self.stop_dist = float(self.get_parameter("stop_dist").value)
+        self.sensor_timeout = float(self.get_parameter("sensor_timeout").value)
+        self.cmd_frame_id = str(self.get_parameter("cmd_frame_id").value)
+        
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        ckpt_path = (
+            Path(get_package_share_directory("robot_lnn"))
+            / "models"
+            / "cfc_odom_scan.pt"
+        )
+        
+        self.model, _ = load_model(ckpt_path, self.device)
+        
+        self.hx: torch.Tensor | None = None
+        self.latest_scan: LaserScan | None = None
+        self.latest_odom: Odometry | None = None
+        self.last_scan_time = None
+        self.last_odom_time = None
+        self.last_tick_time = None
+        
+        self.create_subscription(LaserScan, "/scan", self.scan_cb, 10)
+        self.create_subscription(Odometry, "/odom", self.odom_cb, 10)
+        # self.create_subscription(TwistStamped, "/cmd_vel_nav", self.nav_cb, 10)
+        
+        self.cmd_pub = self.create_publisher(TwistStamped, "/cmd_vel", 10)
+        
+        self.timer = self.create_timer(1.0 / self.control_hz, self._control_loop)
+        self.get_logger().info(f"Loaded {ckpt_path.name} on {self.device} @ {self.control_hz} Hz")
+        
+    def scan_cb(self, msg: LaserScan):
+        self.latest_scan = msg
+        self.last_scan_time = self.get_clock().now()
+        
+        # # convert lidar data to float32 
+        # ranges = np.array(msg.ranges, dtype=np.float32) 
+        # # replace NaN, inf, or out-of-min-range readings with max_range
+        # invalid = ~np.isfinite(ranges) | (ranges <= msg.range_min)
+        # # convert all invalid data to MAX range of the lidar
+        # ranges[invalid] = self.max_range
+        # # clamp and normalize distances to [0.0, 1.0]
+        # ranges = np.clip(ranges, 0.0, self.max_range) / self.max_range
+
+        # # Split scan into num_sectors angular bins and take the minimum distance per sector
+        # chunks = np.array_split(ranges, self.num_sectors)
+        # self.latest_sectors = np.array([c.min() for c in chunks], dtype=np.float32)
+        
+    def odom_cb(self, msg: Odometry):
+        # self.curr_v = float(msg.twist.twist.linear.x)
+        # self.curr_w = float(msg.twist.twist.angular.z)
+        self.latest_odom = msg
+        self.last_odom_time = self.get_clock().now()
+        
+    # def nav_cb(self, msg:TwistStamped):
+    #     pass
+    
+    def _publish_stop(self) -> None:
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.cmd_frame_id
+        self.cmd_pub.publish(msg)
+    
+    def _extract_18_sectors(self, scan: LaserScan) -> tuple[np.ndarray, float]:
+        """Convert 360-deg LaserScan into 18 normalized sectors matching your training pipeline."""
+        ranges = np.asarray(scan.ranges, dtype=np.float32)
+        ranges = np.nan_to_num(
+            ranges,
+            nan=self.lidar_max_range,
+            posinf=self.lidar_max_range,
+            neginf=0.0,
+        )
+        ranges = np.clip(ranges, scan.range_min, self.lidar_max_range)
+
+        # Split into 18 equal angular bins (20 deg each) -> take min per sector
+        bins = np.array_split(ranges, 18)
+        sector_mins = np.array([float(np.min(b)) for b in bins], dtype=np.float32)
+
+        # Front sectors (adjust indices if your 0-deg index is front vs rear)
+        front_min = float(np.min(np.concatenate([sector_mins[:2], sector_mins[-2:]])))
+        norm_sectors = sector_mins / self.lidar_max_range
+        return norm_sectors, front_min
+    
+    @torch.no_grad()
+    def _control_loop(self) -> None:
+        now = self.get_clock().now()
+        if self.latest_scan is None or self.latest_odom is None:
+            return
+        
+        scan_age = (now - self.last_scan_time).nanoseconds * 1e-9
+        odom_age = (now - self.last_odom_time).nanoseconds * 1e-9
+        
+        # check data time
+        if scan_age > self.sensor_timeout or odom_age > self.sensor_timeout:
+            self.get_logger().warn("Sensor timeout; stopping robot and resetting CfC state.")
+            self.hx = None
+            self._publish_stop()
+            return
+        
+        # get time different between two data
+        dt = (
+            1.0 / self.control_hz
+            if self.last_tick_time is None
+            else (now - self.last_tick_time).nanoseconds * 1e-9
+        )
+        
+        # update time 
+        self.last_tick_time = now
+        
+        if dt > 0.5:
+            # Reset recurrent state if loop stalled
+            self.hx = None
+            dt = 1.0 / self.control_hz
+            
+        curr_v = float(self.latest_odom.twist.twist.linear.x)
+        curr_w = float(self.latest_odom.twist.twist.angular.z)
+        norm_sectors, front_min = self._extract_18_sectors(self.latest_scan)
+        
+        feat = np.concatenate(
+            [np.array([dt, curr_v, curr_w], dtype=np.float32), norm_sectors]
+        )  # (21,)
+        
+        # convert into tensor
+        x_tensor = torch.from_numpy(feat).view(1, 1, 21).to(self.device)
+        
+        pred, self.hx = self.model(x_tensor, self.hx)
+        raw_v = float(pred[0, -1, 0].item())
+        raw_w = float(pred[0, -1, 1].item())
+        
+        # Safety envelope + emergency collision guard
+        cmd = TwistStamped()
+        cmd.header.stamp = self.get_clock().now().to_msg()
+        cmd.header.frame_id = self.cmd_frame_id
+
+        if front_min < self.stop_dist:
+            cmd.twist.linear.x = 0.0
+            cmd.twist.angular.z = float(
+                np.clip(raw_w if abs(raw_w) > 0.2 else 0.6, -self.max_w, self.max_w)
+            )
+        else:
+            cmd.twist.linear.x = float(np.clip(raw_v, 0.0, self.max_v))
+            cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
+
+        self.cmd_pub.publish(cmd)
+
+def main(args=None):
+    rclpy.init(args=args)
+    
+    # record_dir = ensure_package_record_dir("record_data")
+    # next_idx, next_save_path = build_next_episode_path(record_dir)
+    
+    node = LNNController()
+    
+    # inspect_ep001_format(record_dir, logger=node.get_logger())
+    # node.get_logger().info(f"Next episode index: {next_idx} -> saving to {next_save_path}")
+    
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.save()
+        node.destroy_node()
+        rclpy.shutdown()
