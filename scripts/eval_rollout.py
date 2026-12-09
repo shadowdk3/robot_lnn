@@ -2,6 +2,13 @@
 The script measures how closely the model predicts the human teleoperation commands
 cmd_v: linear velocity in m/s
 cmd_w: angular velocity in rad/s
+
+X columns 0–2:   dt and odometry velocities
+X columns 3–20:  18 LiDAR sectors
+X column 21:     normalized goal distance
+X column 22:     normalized goal heading
+y columns 0–1:   target linear and angular commands
+
 """
 
 from pathlib import Path
@@ -14,7 +21,7 @@ from model import ObstacleCfCModel
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 PKG_DIR = SCRIPTS_DIR.parent
-TEST_DATA_DIR = Path("/home/user/turlebot3_ws/src/robot_lnn/test/lnn_data")
+TEST_DATA_DIR = Path("/home/user/turlebot3_ws/src/robot_lnn/record_data/odom_scan_head_goal/test")
 
 # train.py serializes TrainConfig while running as the "__main__" module.
 # Register the equivalent class name here so older checkpoints can be loaded.
@@ -57,7 +64,7 @@ def rollout_episode(
         # Each loop processes exactly one sensor sample
         # For one episode row: x_arr[t] shape: [21]
         # The tensor becomes: [1, 1, 21]
-        step_x = torch.from_numpy(x_arr[t : t + 1]).unsqueeze(0).to(device)  # (1, 1, 21)
+        step_x = torch.from_numpy(x_arr[t : t + 1]).unsqueeze(0).to(device)  # (1, 1, 23)
         # out contains the predicted velocity commands.
         # hx contains the updated network memory.
         out, hx = model(step_x, hx)
@@ -185,13 +192,14 @@ def plot_rollout(
 
 def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ckpt_path = PKG_DIR / "runs" / "cfc_autoncp_best.pt"
+    ckpt_path = PKG_DIR / "runs" / "cfc_goal_best.pt"
     out_dir = PKG_DIR / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     test_episodes = list_test_episode_files(TEST_DATA_DIR, pattern="*.npz")
-    model, _ = load_model(ckpt_path, device)
-
+    model, cfg = load_model(ckpt_path, device)
+    print(f"Checkpoint expects {cfg.in_features} input features")
+    
     all_v_mae: list[float] = []
     all_w_mae: list[float] = []
 
@@ -200,6 +208,19 @@ def main() -> None:
             x_arr = np.asarray(data["X"], dtype=np.float32)
             y_arr = np.asarray(data["y"], dtype=np.float32)
 
+        if x_arr.ndim != 2 or x_arr.shape[1] != cfg.in_features:
+            raise ValueError(
+                f"{ep_path.name}: checkpoint expects X (*, {cfg.in_features}), "
+                f"got {x_arr.shape}"
+            )
+        if y_arr.shape != (len(x_arr), cfg.out_features):
+            raise ValueError(
+                f"{ep_path.name}: expected y ({len(x_arr)}, {cfg.out_features}), "
+                f"got {y_arr.shape}"
+            )
+        if not np.isfinite(x_arr).all() or not np.isfinite(y_arr).all():
+            raise ValueError(f"{ep_path.name}: data contains NaN or infinity")
+                
         pred_arr = rollout_episode(model, x_arr, device)
         v_mae = float(np.mean(np.abs(pred_arr[:, 0] - y_arr[:, 0])))
         w_mae = float(np.mean(np.abs(pred_arr[:, 1] - y_arr[:, 1])))

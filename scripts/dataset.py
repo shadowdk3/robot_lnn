@@ -8,11 +8,11 @@ class EpisodeWindowDataset(Dataset):
     """Sliding-window sequence dataset over per-episode .npz files.
 
     Each episode contains:
-      X: (L, 21) float32 -> [dt, curr_v, curr_w, sector_0..sector_17]
+      X: (L, 23) float32 -> [dt, curr_v, curr_w, sector_0..sector_17, dist_norm, head_norm]
       y: (L, 2)  float32 -> [cmd_v, cmd_w]
 
     Returns windows of shape:
-      x_win: (T, 21) float32
+      x_win: (T, 23) float32
       y_win: (T, 2)  float32 (sequence-to-sequence targets)
       y_last: (2,)   float32 (final-step target, if needed)
     """

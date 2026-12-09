@@ -288,3 +288,21 @@ Available parameters in the current controller:
 The default speed limits are parameters, not validated safety ratings. Set
 limits appropriate for your platform and test in simulation before using a
 physical robot.
+
+
+
+To reduce the linear-velocity error, I’d try these in order:
+
+Find where the error happens. The plots look fairly close during steady speeds; the bigger differences appear around starts, stops, and speed changes. Compare cmd_v errors separately for transitions and steady sections. If the error is mostly a delay, adding more epochs probably won’t fix it.
+
+Align training and evaluation. train.py trains on 20-step windows with a fresh hidden state, while eval_rollout.py carries state across the episode. Make those behaviors consistent before comparing model changes.
+
+Improve command/sensor timing. The collector samples the latest /scan, /odom, and /cmd_vel independently. If those messages arrive at different times, the training pair may associate a command with slightly stale sensor data. Record timestamps and pair measurements closely in time.
+
+Give the model path context. The current goal features are distance and final-yaw error; they don’t describe the planned route. Nav2’s forward speed depends on path curvature and obstacles. A lookahead point from the Nav2 plan, expressed in the robot frame, could help. Add it consistently to collection, training, evaluation, and inference, then retrain.
+
+Collect more varied examples. Include straight driving, curves, obstacle approaches, deceleration, and goal arrival. Check that the dataset isn’t dominated by one speed pattern. Keep whole episodes separated between training, validation, and your separate test set.
+
+Only then tune the loss. If cmd_v remains worse, try giving its loss a bit more weight, but compare against the existing loss on validation data. Don’t repeatedly tune against the test episodes.
+
+Don’t clip the distance or heading features to zero inside Nav2’s goal tolerance; retain the measurements and check that the recorded velocity targets show the desired stopping behavior.

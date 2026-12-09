@@ -35,12 +35,12 @@ class TrainConfig:
     grad_clip: float = 1.0              # limits gradient size, 限制梯度大小，防止训练突然变得不稳定。
     smooth_l1_beta: float = 0.1
     val_episodes: int = 3
-    in_features: int = 21               # the model receives 21 input values.
+    in_features: int = 23               # the model receives 23 input values.
     out_features: int = 2               # the model returns 2 outputs: Linear velocity cmd_v, Angular velocity cmd_w
     cfc_units: int = 32
     cfc_output_units: int = 4
     cfc_sparsity: float = 0.5
-    record_dir: Path = SCRIPTS_DIR.parent / "record_data"
+    record_dir: Path = SCRIPTS_DIR.parent / "record_data" / "odom_scan_head_goal"
     out_dir: Path = SCRIPTS_DIR.parent / "runs"
 
 def save_loss_curve(history: list[dict[str, float]], out_path: Path) -> None:
@@ -185,16 +185,34 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
     episode_paths = sorted(cfg.record_dir.glob("ep_*.npz"))
-    # Uses the first 12 episodes for training.
-    train_paths = episode_paths[:12]
+    
+    if len(episode_paths) <= cfg.val_episodes:
+        raise ValueError(
+            f"Need more than {cfg.val_episodes} episodes; found {len(episode_paths)}"
+        )
+    
+    # random shuffle dataset
+    rng = np.random.default_rng(cfg.seed)
+    shuffled_paths = [
+        episode_paths[i] for i in rng.permutation(len(episode_paths))
+    ]
+    
+    # Uses the first episodes for training.
+    train_paths = episode_paths[:-cfg.val_episodes]
     # Uses later episodes for validation.
-    val_paths = episode_paths[12:]
+    val_paths = episode_paths[-cfg.val_episodes:]
 
-    train_ds = EpisodeWindowDataset(train_paths, seq_len=20, stride=1)
-    val_ds = EpisodeWindowDataset(val_paths, seq_len=20, stride=1)
+    print(f"Training episodes: {[p.name for p in train_paths]}")
+    print(f"Validation episodes: {[p.name for p in val_paths]}")
 
-    train_loader = DataLoader(train_ds, batch_size=64, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=64, shuffle=False)
+    train_ds = EpisodeWindowDataset(train_paths, seq_len=cfg.seq_len, stride=cfg.stride)
+    val_ds = EpisodeWindowDataset(val_paths, seq_len=cfg.seq_len, stride=cfg.stride)
+
+    # for i, (X_ep, y_ep) in enumerate(train_ds.episodes):
+    #     print(f"Episode {i + 1}: X={tuple(X_ep.shape)}, y={tuple(y_ep.shape)}")
+
+    train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False)
 
     model = ObstacleCfCModel(cfg).to(device)
     """
