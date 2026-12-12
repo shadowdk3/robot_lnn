@@ -32,6 +32,7 @@ setup(
     entry_points={
         'console_scripts': [
             'data_collector = robot_lnn.data_collector:main',
+            'data_collector_new = robot_lnn.data_collector_new:main',
             'lnn_controller = robot_lnn.lnn_controller:main',
         ],
     },
