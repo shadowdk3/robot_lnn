@@ -1,5 +1,7 @@
+import json
 import math
-from typing import List, Optional, Tuple
+from pathlib import Path
+from typing import List, Optional, Tuple, Dict, Any
 
 import rclpy
 from action_msgs.msg import GoalStatus
@@ -32,39 +34,137 @@ def build_tangent_waypoints(
         waypoints.append((x, y, last_yaw))
     return waypoints
 
+def load_pattern_config(
+    config_path: str,
+    pattern_name: Optional[str],
+    direction: Optional[str],
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Load and validate a pattern entry from JSON config."""
+    path = Path(config_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Config JSON not found: {path}")
 
+    with path.open("r", encoding="utf-8") as f:
+        data: Dict[str, Any] = json.load(f)
+
+    patterns = data.get("patterns")
+    if not isinstance(patterns, dict) or not patterns:
+        raise ValueError(f"JSON '{path}' must contain a non-empty 'patterns' object.")
+
+    selected_pattern = (
+        pattern_name
+        if pattern_name
+        else str(data.get("default_pattern", next(iter(patterns.keys()))))
+    )
+    if selected_pattern not in patterns:
+        raise KeyError(
+            f"Pattern '{selected_pattern}' not found in '{path}'. "
+            f"Available: {list(patterns.keys())}"
+        )
+
+    selected_direction = (
+        direction if direction else str(data.get("default_direction", "forward"))
+    ).lower()
+    if selected_direction not in ("forward", "reverse"):
+        raise ValueError("direction must be 'forward' or 'reverse'.")
+
+    cfg = patterns[selected_pattern]
+    raw_coords = cfg.get("coords")
+    if not isinstance(raw_coords, list) or len(raw_coords) == 0:
+        raise ValueError(f"Pattern '{selected_pattern}' must define non-empty 'coords'.")
+
+    coords: List[Tuple[float, float]] = []
+    for pt in raw_coords:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise ValueError(f"Invalid coordinate pair in '{selected_pattern}': {pt}")
+        coords.append((float(pt[0]), float(pt[1])))
+
+    default_handoff = float(cfg.get("default_handoff", 0.55))
+    raw_handoff = cfg.get("handoff_dist")
+    if raw_handoff is None:
+        handoff_list = [default_handoff] * len(coords)
+    else:
+        if not isinstance(raw_handoff, list) or len(raw_handoff) != len(coords):
+            raise ValueError(
+                f"'handoff_dist' length ({len(raw_handoff) if isinstance(raw_handoff, list) else 'invalid'}) "
+                f"must match 'coords' length ({len(coords)}) in '{selected_pattern}'."
+            )
+        handoff_list = [float(d) for d in raw_handoff]
+
+    min_elapsed_sec = float(cfg.get("min_elapsed_sec", 0.25))
+
+    if selected_direction == "reverse":
+        coords.reverse()
+        handoff_list.reverse()
+
+    return (
+        selected_pattern,
+        selected_direction,
+        {
+            "coords": coords,
+            "handoff_dist": handoff_list,
+            "default_handoff": default_handoff,
+            "min_elapsed_sec": min_elapsed_sec,
+        },
+    )
+    
 class SmoothWaypointRunner(Node):
     def __init__(self) -> None:
         super().__init__("smooth_waypoint_runner")
         
-        raw_coords: List[Tuple[float, float]] = [
-            (1.4388773441314697, 2.287998676300049),
-            (1.7800, 2.4500),
-            (2.4573426246643066, 2.1252822875976562),
-            (2.086310863494873, 1.4756402969360352),
-            (1.9941, 1.3860),
-            (2.1973750591278076, 0.5713937282562256),
-            (3.0505552291870117, 0.9769381880760193),
-            (2.8319947719573975, 1.3983533382415771),
-        ]
+        default_json = str(Path(__file__).with_name("waypoints_config.json"))
+        self.declare_parameter("config_path", default_json)
+        self.declare_parameter("pattern", "")
+        self.declare_parameter("direction", "")
         
-        self.waypoints = build_tangent_waypoints(raw_coords)
+        config_path = str(self.get_parameter("config_path").value)
+        pattern_param = str(self.get_parameter("pattern").value).strip() or None
+        direction_param = str(self.get_parameter("direction").value).strip() or None
+        
+        self.pattern_name, self.direction, cfg = load_pattern_config(
+            config_path=config_path,
+            pattern_name=pattern_param,
+            direction=direction_param,
+        )
+        
+        self.waypoints = build_tangent_waypoints(cfg["coords"])
+        self.default_handoff_dist: float = cfg["default_handoff"]
+        self.per_wp_handoff_dist: List[float] = cfg["handoff_dist"]
+        self.min_elapsed_sec: float = cfg["min_elapsed_sec"]
+        
+        # raw_coords: List[Tuple[float, float]] = [
+        #     (1.4388773441314697, 2.287998676300049),
+        #     (1.7800, 2.4500),
+        #     (2.4573426246643066, 2.1252822875976562),
+        #     (2.086310863494873, 1.4756402969360352),
+        #     (1.9941, 1.3860),
+        #     (2.1973750591278076, 0.5713937282562256),
+        #     (3.0505552291870117, 0.9769381880760193),
+        #     (2.8319947719573975, 1.3983533382415771),
+        # ]
+        
+        # self.waypoints = build_tangent_waypoints(raw_coords)
 
-        # 可依實際速度與轉彎半徑調整
-        self.handoff_dist: float = 0.55
-        self.min_elapsed_sec: float = 0.25
-        self.per_wp_handoff_dist: List[float] = [
-            0.75,  # WP1: 上爬段提前切向過渡點
-            0.65,  # WP2: 弧線頂部順接往東南
-            0.75,  # WP3
-            0.65,  # WP4
-            0.65,  # WP5
-            0.55,  # WP6
-            0.65,  # WP7
-            0.35,  # WP8 (最後一點由 Nav2 收斂，不會提前 handoff)
-        ]
+        # # 可依實際速度與轉彎半徑調整
+        # self.handoff_dist: float = 0.55
+        # self.min_elapsed_sec: float = 0.25
+        # self.per_wp_handoff_dist: List[float] = [
+        #     0.75,  # WP1: 上爬段提前切向過渡點
+        #     0.65,  # WP2: 弧線頂部順接往東南
+        #     0.75,  # WP3
+        #     0.65,  # WP4
+        #     0.65,  # WP5
+        #     0.55,  # WP6
+        #     0.65,  # WP7
+        #     0.35,  # WP8 (最後一點由 Nav2 收斂，不會提前 handoff)
+        # ]
         self.base_frames: Tuple[str, ...] = ("base_footprint", "base_link")
 
+        self.get_logger().info(
+            f"Config='{config_path}' | pattern='{self.pattern_name}' | "
+            f"direction='{self.direction}' | waypoints={len(self.waypoints)}"
+        )
+        
         self.current_xy: Optional[Tuple[float, float]] = None
         self.idx: int = 0
         self.goal_sent_time = None
