@@ -34,6 +34,11 @@ setup(
             'data_collector = robot_lnn.data_collector:main',
             'data_collector_new = robot_lnn.data_collector_new:main',
             'lnn_controller = robot_lnn.lnn_controller:main',
+            
+            'get_current_robot_pose = robot_lnn.get_current_robot_pose:main',
+            # 'waypoint_runner = robot_lnn.waypoint_runner:main',
+            'smooth_waypoint_runner = robot_lnn.smooth_waypoint_runner:main',
+            
         ],
     },
 )
