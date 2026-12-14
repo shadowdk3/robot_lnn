@@ -90,11 +90,13 @@ def load_pattern_config(
                 f"must match 'coords' length ({len(coords)}) in '{selected_pattern}'."
             )
         handoff_list = [float(d) for d in raw_handoff]
-
+            
     min_elapsed_sec = float(cfg.get("min_elapsed_sec", 0.25))
 
     if selected_direction == "reverse":
         coords.reverse()
+        raw_reverse_handoff = cfg.get("reverse_handoff_dist")
+        handoff_list = [float(d) for d in raw_reverse_handoff]
         handoff_list.reverse()
 
     return (

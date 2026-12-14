@@ -307,26 +307,7 @@ Only then tune the loss. If cmd_v remains worse, try giving its loss a bit more 
 
 Don’t clip the distance or heading features to zero inside Nav2’s goal tolerance; retain the measurements and check that the recorded velocity targets show the desired stopping behavior.
 
-path 1
+train with goal:
+- arr ahead 
 
-pos=(1.7393, 1.4077) | q=(0.0000, 0.0000, 0.9254, 0.3790)
-pos=(1.6293, 2.4091) | q=(0.0000, 0.0000, 0.2695, 0.9630)
-pos=(2.1762, 2.3538) | q=(0.0000, 0.0000, -0.3577, 0.9338)
-pos=(2.2393, 1.5912) | q=(0.0000, 0.0000, 0.9148, -0.4040)
-pos=(1.9964, 0.8918) | q=(0.0000, 0.0000, -0.5574, 0.8303)
-pos=(2.6365, 0.6084) | q=(0.0000, 0.0000, 0.1962, 0.9806)
-pos=(3.0526, 1.3659) | q=(0.0000, 0.0000, 0.8211, 0.5707)
-
-
-
-
-    # raw_waypoints: list[tuple[float, float, float, float, float, float]] = [
-    #     (1.7393, 1.4077, 0.0000, 0.0000,  0.9254,  0.3790),
-    #     (1.6293, 2.4091, 0.0000, 0.0000,  0.2695,  0.9630),
-    #     (2.1762, 2.3538, 0.0000, 0.0000, -0.3577,  0.9338),
-    #     (2.2393, 1.5912, 0.0000, 0.0000,  0.9148, -0.4040),
-    #     (1.9964, 0.8918, 0.0000, 0.0000, -0.5574,  0.8303),
-    #     (2.6365, 0.6084, 0.0000, 0.0000,  0.1962,  0.9806),
-    #     (3.0526, 1.3659, 0.0000, 0.0000,  0.8211,  0.5707),
-    # ]
-    
+ep001, ep002: s-partten forward 

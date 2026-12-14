@@ -1,7 +1,7 @@
 import numpy as np
 
-# data = np.load("../record_data/ep_002.npz")
-data = np.load("../record_data/lnn_data_smooth/ep_001_trimmed.npz")
+# data = np.load("../record_data/ep_004.npz")
+data = np.load("../record_data/lnn_data_smooth/ep_004_trimmed.npz")
 
 y = data["y"]  # shape: (N, 2)
 dy = np.diff(y, axis=0)  # 相鄰兩幀的變化量
