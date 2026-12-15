@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 
-INPUT_FEATURES = 23
+INPUT_FEATURES = 32
 OUTPUT_FEATURES = 2
 NUM_LIDAR_SECTORS = 18
 
