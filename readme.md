@@ -311,3 +311,8 @@ train with goal:
 - arr ahead 
 
 ep001, ep002: s-partten forward 
+ep003, ep004: s-partten reverse
+ep005, ep006: wall follow forward
+ep007, ep008: wall follow reverse
+ep009, ep010: simple 8-partten forward
+ep011, ep012: simple 8-partten reverse

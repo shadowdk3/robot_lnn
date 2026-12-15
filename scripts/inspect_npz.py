@@ -105,7 +105,7 @@ def main() -> int:
             description="Validate robot_lnn training episode arrays and feature ranges."
     )
     
-    default_dir = Path(__file__).resolve().parents[1] / "record_data" / "odom_scan_head_goal"
+    default_dir = Path(__file__).resolve().parents[1] / "record_data" / "lnn_data_smooth" / "clean_data"
     parser.add_argument(
         "path",
         nargs="?",

@@ -41,6 +41,162 @@
         0.35
       ]
 
+    },
+    
+    "perimeter_1": {
+      "description": "Smoothed perimeter trajectory from pose/goal logs with tangent transition points for clean recording",
+      "default_handoff": 0.65,
+      "min_elapsed_sec": 0.25,
+      "coords": [
+        [3.0836, 1.5744],
+        [3.571053981781006, -0.0029132068157196045],
+        [2.9192, -0.7866],
+        [2.1353728771209717, -1.3197424411773682],
+        [0.7499, -1.4427],
+        [0.42228996753692627, -1.374219298362732]
+      ],
+      "handoff_dist": [
+        0.80,
+        1.50,
+        1.50,
+        1.50,
+        1.50,
+        0.80
+      ],
+      "reverse_handoff_dist": [
+        0.80,
+        1.00,
+        1.50,
+        1.50,
+        1.50,
+        0.80
+      ]
+    },
+
+     "figure8_pattern_bk": {
+      "description": "Pattern 3: Smooth Close-Quarter Figure-8 with custom per-waypoint handoff radii",
+      "default_handoff": 0.50,
+      "min_elapsed_sec": 0.25,
+      "coords": [
+        [0.4629, 1.5614],
+        [1.1182, 0.9061],
+        [2.0438, 0.7625],
+        [1.4981, -0.1848],
+        [0.8055, 0.2958],
+        [0.2136, -0.0615],
+        [0.1082, -0.5008],
+        [0.6686, -0.7143],
+        [1.4441, 1.3809],
+        [1.3483, 1.7916]
+      ],
+
+      "handoff_dist": [
+        0.60,
+        0.55,
+        0.45,
+        0.50,
+        0.50,
+        0.50,
+        0.50,
+        0.45,
+        0.55,
+        0.35
+      ],
+      "reverse_handoff_dist": [
+        0.55,
+        0.50,
+        0.45,
+        0.45,
+        0.52,
+        0.58,
+        0.48,
+        0.45,
+        0.55,
+        0.35
+      ]
+    },
+
+    "figure8_pattern": {
+      "description": "Pattern 3: Smooth Close-Quarter Figure-8 with custom per-waypoint handoff radii",
+      "default_handoff": 0.50,
+      "min_elapsed_sec": 0.25,
+      "coords": [
+        [0.4629, 1.5614],
+        [1.1182, 0.9061],
+        [2.0438, 0.7625],
+        [1.4981, -0.1848],
+        [0.8055, 0.2958],
+        [0.2136, -0.0615],
+        [0.1082, -0.5008],
+        [0.6686, -0.7143],
+        [1.1981, -0.2851],
+        [0.9786, 0.5566],
+        [1.4441, 1.3809],
+        [1.3483, 1.7916]
+      ],
+      "handoff_dist": [
+        0.55,
+        0.62,
+        0.45,
+        0.52,
+        0.58,
+        0.48,
+        0.42,
+        0.48,
+        0.48,
+        0.48,
+        0.55,
+        0.35
+      ],
+      "reverse_handoff_dist": [
+        0.55,
+        0.50,
+        0.45,
+        0.45,
+        0.52,
+        0.58,
+        0.48,
+        0.45,
+        0.55,
+        0.55,
+        0.35
+      ]
+    },
+
+    "simple_8_pattern": {
+      "description": "Smoothed 8-point figure-8 pattern derived from 8_goal_3.txt and 8_3.txt for training",
+      "default_handoff": 0.45,
+      "min_elapsed_sec": 0.40,
+      "coords": [
+        [3.4584, 0.6039],
+        [2.6670, 0.5410],
+        [1.9605, 0.8373],
+        [2.4907, 1.4357],
+        [2.9497, 1.3761],
+        [2.7699, 0.6794],
+        [2.5504, -0.1208],
+        [3.1708, -0.4046]
+      ],
+      "handoff_dist": [
+        0.95,
+        0.95,
+        0.58,
+        0.55,
+        0.60,
+        0.65,
+        0.65,
+        0.55
+      ],
+      "reverse_handoff_dist": [
+        0.55,
+        0.65,
+        0.55,
+        0.50,
+        0.55,
+        0.58,
+        0.70,
+        0.80
+      ]
     }
   }
 }

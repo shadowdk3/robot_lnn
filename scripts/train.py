@@ -35,7 +35,7 @@ class TrainConfig:
     grad_clip: float = 1.0              # limits gradient size, 限制梯度大小，防止训练突然变得不稳定。
     smooth_l1_beta: float = 0.1
     val_episodes: int = 3
-    in_features: int = 23               # the model receives 23 input values.
+    in_features: int = 32               # the model receives 32 input values.
     out_features: int = 2               # the model returns 2 outputs: Linear velocity cmd_v, Angular velocity cmd_w
     cfc_units: int = 32
     cfc_output_units: int = 4
@@ -192,10 +192,10 @@ def main() -> None:
         )
     
     # random shuffle dataset
-    rng = np.random.default_rng(cfg.seed)
-    shuffled_paths = [
-        episode_paths[i] for i in rng.permutation(len(episode_paths))
-    ]
+    # rng = np.random.default_rng(cfg.seed)
+    # shuffled_paths = [
+    #     episode_paths[i] for i in rng.permutation(len(episode_paths))
+    # ]
     
     # Uses the first episodes for training.
     train_paths = episode_paths[:-cfg.val_episodes]

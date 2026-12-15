@@ -42,7 +42,7 @@ class ObstacleCfCModel(nn.Module):
         Create the CfC Module
         
         e.g:
-            in_features = 21                    # The model receives 21 values per time step
+            in_features = 32                    # The model receives 21 values per time step
             units = wiring                      # Uses the previously created sparse wiring
             batch_first=True                    # Tells PyTorch that the batch dimension comes first
                                                 # [batch_size, sequence_length, input_features]
