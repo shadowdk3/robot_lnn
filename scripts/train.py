@@ -39,7 +39,7 @@ class TrainConfig:
     cfc_units: int = 32
     cfc_output_units: int = 4
     cfc_sparsity: float = 0.5
-    record_dir: Path = SCRIPTS_DIR.parent / "record_data" / "lnn_data_smooth"/"clean_data"
+    record_dir: Path = SCRIPTS_DIR.parent / "record_data" / "lnn_data_smooth"
     out_dir: Path = SCRIPTS_DIR.parent / "runs"
 
 
@@ -162,6 +162,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, default=defaults.out_dir)
     return parser.parse_args()
 
+def _collect_npz_episodes(directory: Path) -> list[Path]:
+    if not directory.exists() or not directory.is_dir():
+        return []
+    return sorted(directory.glob("*.npz"))
 
 def main() -> None:
     args = parse_args()
@@ -182,15 +186,33 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    episode_paths = sorted(cfg.record_dir.glob("ep_*.npz"))
-    if len(episode_paths) <= cfg.val_episodes:
-        raise ValueError(
-            f"Need more than {cfg.val_episodes} episodes; found {len(episode_paths)} in {cfg.record_dir}"
-        )
+    train_subdir = cfg.record_dir / "train"
+    val_subdir = cfg.record_dir / "val"
+    
+    if train_subdir.is_dir() and val_subdir.is_dir():
+        train_paths = _collect_npz_episodes(train_subdir)
+        val_paths = _collect_npz_episodes(val_subdir)
+        if not train_paths or not val_paths:
+            raise ValueError(
+                f"Expected non-empty .npz episodes in both {train_subdir} ({len(train_paths)}) "
+                f"and {val_subdir} ({len(val_paths)})"
+            )
+    else:
+        episode_paths = _collect_npz_episodes(cfg.record_dir)
+        if len(episode_paths) <= cfg.val_episodes:
+            raise ValueError(
+                f"Need more than {cfg.val_episodes} episodes; found {len(episode_paths)} in {cfg.record_dir}"
+            )
+            
+    # episode_paths = sorted(cfg.record_dir.glob("ep_*.npz"))
+    # if len(episode_paths) <= cfg.val_episodes:
+    #     raise ValueError(
+    #         f"Need more than {cfg.val_episodes} episodes; found {len(episode_paths)} in {cfg.record_dir}"
+    #     )
 
-    # Deterministic ordered split (no random episode shuffling)
-    train_paths = episode_paths[: -cfg.val_episodes]
-    val_paths = episode_paths[-cfg.val_episodes :]
+        # Deterministic ordered split (no random episode shuffling)
+        train_paths = episode_paths[: -cfg.val_episodes]
+        val_paths = episode_paths[-cfg.val_episodes :]
 
     print(f"Training episodes ({len(train_paths)}): {[p.name for p in train_paths]}")
     print(f"Validation episodes ({len(val_paths)}): {[p.name for p in val_paths]}")
