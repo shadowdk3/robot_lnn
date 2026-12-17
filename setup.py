@@ -14,6 +14,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join("share", package_name, "launch"), glob("launch/*.py")),
         (os.path.join("share", package_name, "models"), glob("models/*.pt")),
+        (os.path.join("share", package_name, "config"), glob("config/*.json")),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -32,7 +33,13 @@ setup(
     entry_points={
         'console_scripts': [
             'data_collector = robot_lnn.data_collector:main',
+            'data_collector_new = robot_lnn.data_collector_new:main',
             'lnn_controller = robot_lnn.lnn_controller:main',
+            
+            'get_current_robot_pose = robot_lnn.get_current_robot_pose:main',
+            # 'waypoint_runner = robot_lnn.waypoint_runner:main',
+            'smooth_waypoint_runner = robot_lnn.smooth_waypoint_runner:main',
+            
         ],
     },
 )

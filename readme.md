@@ -1,25 +1,30 @@
 # robot_lnn
 
-This package records robot-navigation examples, trains a liquid neural network
-(LNN) to imitate velocity commands, and runs the trained model as a ROS 2 node.
+robot_lnn is a ROS 2 package for recording Nav2 navigation data in the TurtleBot3 simulation environment, training a liquid neural network (LNN), and deploying the trained model to predict TurtleBot3 velocity commands.
 
-## Requirements
+The package:
 
-- ROS 2 and a built workspace containing `robot_lnn`
-- A Python 3.12 environment with PyTorch, NumPy, and `ncps`
-- A checkpoint at `src/robot_lnn/models/cfc_odom_scan.pt`
+- records `/scan`, `/odom`, `/amcl_pose`, `/goal_pose`, `/plan`, and
+  `/cmd_vel`;
+- converts those messages into a fixed 32-value model input;
+- trains a Closed-form Continuous-time (CfC) liquid neural network;
+- runs the trained model as `lnn_controller`;
+- publishes `TwistStamped` commands on `/cmd_vel`.
 
-The installed ROS console script may use `/usr/bin/python3`, while PyTorch is
-installed in `~/ros2_venv`. In that setup, expose the virtual environment's
-packages to the ROS process with `PYTHONPATH`. Keep this command on one line:
+The model learns to imitate the Nav2 command recorded in each situation. It
+does not calculate a Nav2 path or use a fixed obstacle-avoidance rule.
+
+## 1. Environment setup
+
+The ROS console script may use `/usr/bin/python3`, while PyTorch is installed
+in `~/ros2_venv`. Before running the controller, expose the virtual
+environment's packages to ROS:
 
 ```bash
 export PYTHONPATH="/home/user/ros2_venv/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-Source ROS, activate the environment, add `PYTHONPATH`, then source the
-workspace overlay. Replace `jazzy` if your ROS installation uses another
-distro:
+Source ROS, activate the virtual environment, and source the workspace:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
@@ -29,75 +34,134 @@ cd ~/turlebot3_ws
 source install/setup.bash
 ```
 
-## What the LNN does
+Replace `jazzy` if your ROS distribution is different.
 
-The model is a Closed-form Continuous-time (CfC) recurrent neural network with
-AutoNCP sparse wiring. It processes sensor measurements over time using a
-hidden state, then predicts two velocity values:
+## 2. Build the package
 
-- `linear.x`: forward velocity in m/s
-- `angular.z`: yaw velocity in rad/s
+From the workspace root:
 
-At each training sample, the input contains 21 values:
+```bash
+cd ~/turlebot3_ws
+colcon build --packages-select robot_lnn
+source install/setup.bash
+```
+
+## 3. Run the LNN controller
+
+Start the TurtleBot3 simulation or robot, Nav2, localization, and the required
+topics first. The controller needs:
+
+- `/scan`
+- `/odom`
+- `/amcl_pose`
+- `/goal_pose`
+- `/plan`
+
+Then run:
+
+```bash
+ros2 run robot_lnn lnn_controller --ros-args \
+  -p use_sim_time:=true \
+  -p max_v:=0.6 \
+  -p max_w:=0.8 \
+  -p stop_dist:=0.45 \
+  -p goal_tolerance:=0.18
+```
+
+For a real robot, remove `use_sim_time:=true` and choose safe velocity and
+distance limits for that robot.
+
+The controller uses a checkpoint from `robot_lnn/models`. The default
+checkpoint is `cfc_autoncp_best_straight_only.pt`. To choose another checkpoint:
+
+```bash
+ros2 run robot_lnn lnn_controller --ros-args \
+  -p ckpt_path:=/home/user/turlebot3_ws/src/robot_lnn/models/your_model.pt
+```
+
+## 4. How the model input is made
+
+Each 20 Hz sample contains 32 values:
 
 ```text
-[dt, odom_linear_velocity, odom_angular_velocity,
- sector_0, sector_1, ..., sector_17]
+X = [
+  dt,
+  odom_linear_velocity,
+  odom_angular_velocity,
+
+  sector_0, sector_1, ..., sector_17,
+
+  goal_distance_normalized,
+  goal_heading_normalized,
+
+  lookahead_0.3m_x,
+  lookahead_0.3m_y,
+  lookahead_0.3m_heading,
+
+  lookahead_0.6m_x,
+  lookahead_0.6m_y,
+  lookahead_0.6m_heading,
+
+  lookahead_1.0m_x,
+  lookahead_1.0m_y,
+  lookahead_1.0m_heading
+]
 ```
 
-The 18 LiDAR sectors contain normalized minimum distances. The training target
-is the recorded command:
+The input is stored as:
 
 ```text
-[cmd_linear_velocity, cmd_angular_velocity]
+X.shape = (number_of_samples, 32)
 ```
 
-Training is supervised imitation learning: the model sees the sensor values
-and the command that was issued in that situation. The training script creates
-20-sample windows, runs them through the CfC model, compares its predictions
-with the recorded commands using Smooth L1 loss, and updates the weights with
-AdamW. The best validation checkpoint is saved.
+The model output is:
 
-During controller inference, the node sends one sample at a time to the model
-and carries the CfC hidden state (`hx`) forward between timer ticks. The
-controller resets that state after a sensor timeout or a long control-loop
-pause.
-
-## Current controller and Nav2 relationship
-
-The `lnn_controller` node currently:
-
-- subscribes to `/scan` (`sensor_msgs/msg/LaserScan`) and `/odom`
-  (`nav_msgs/msg/Odometry`);
-- publishes `geometry_msgs/msg/TwistStamped` on `/cmd_vel`;
-- runs at 10 Hz by default;
-- loads `share/robot_lnn/models/cfc_odom_scan.pt`;
-- clips output velocities and stops when sensor data becomes stale or the
-  front obstacle guard is triggered.
-
-The model was trained using recorded `/cmd_vel` commands, including commands
-recorded while navigating with Nav2. However, the current 21 model inputs do
-**not** include a goal or planned path. The model may imitate the recorded
-behavior in similar situations, but it does not know which goal Nav2 is trying
-to reach and is not guaranteed to navigate to arbitrary goals.
-
-This node publishes velocity commands directly; it is not a Nav2 controller
-plugin and does not receive Nav2's planned path or manage `NavigateToPose`
-goals. Do not let Nav2, teleoperation, and this node publish competing
-commands to the same `/cmd_vel` topic. For goal-aware Nav2 integration, the
-training data and model inputs need path/goal information, and the LNN must be
-integrated as the controller (or otherwise coordinated with Nav2).
-
-## How the model predicts robot speed
-The model learns which velocity a human operator used during previous situations.
-
+```text
+y = [cmd_linear_velocity, cmd_angular_velocity]
 ```
-LiDAR distance sectors
-Odometry velocity
-Time interval
+
+or:
+
+```text
+[linear.x, angular.z]
+```
+
+### Why each feature is used
+
+| Input | Why it is useful |
+|---|---|
+| `dt` | Gives the time between samples. |
+| `odom_linear_velocity` | Shows the robot's current forward speed. |
+| `odom_angular_velocity` | Shows the robot's current turning speed. |
+| 18 LiDAR sectors | Describe nearby obstacles around the robot. |
+| Goal distance | Shows how far the robot is from the selected goal. |
+| Goal heading | Shows the goal orientation relative to the robot yaw. |
+| 0.3 m lookahead point | Shows the immediate direction of the Nav2 path. |
+| 0.6 m lookahead point | Shows the path direction slightly farther ahead. |
+| 1.0 m lookahead point | Shows the longer-term path direction and curve. |
+
+The lookahead points are transformed from the map frame into the robot frame.
+The model therefore sees the path as:
+
+```text
+x = forward
+y = left/right
+heading = path direction relative to robot yaw
+```
+
+This is more useful than giving the whole Nav2 costmap to the network.
+
+## 5. Simple LNN training picture
+
+```text
+Recorded Nav2 episode
+        |
+        |  /scan /odom /amcl_pose /goal_pose /plan /cmd_vel
+        v
+32-value feature vector at every 20 Hz sample
         |
         v
-20-step input sequence
+20-sample time window
         |
         v
 CfC liquid neural network
@@ -109,200 +173,25 @@ AutoNCP sparse wiring
 Linear output head
         |
         v
-[cmd_v, cmd_w]
-```
-
-### One input step contains:
-
-```
-[dt, current_v, current_w, sector_0, ..., sector_17]
-```
-
-- dt: time from the previous sample
-- current_v: robot linear speed from /odom
-- current_w: robot angular speed from /odom
-- sector_0 to sector_17: normalized LiDAR distances
-
-### The model predicts:
-
-```
-cmd_v: target linear velocity in m/s
-cmd_w: target angular velocity in rad/s
-```
-
-### During inference:
-
-```
-20 sensor samples
+Predicted [linear.x, angular.z]
         |
+        | compare with recorded Nav2 command
         v
-ObstacleCfCModel
-        |
-        v
-[linear velocity, angular velocity]
-        |
-        v
-Publish the result as geometry_msgs/msg/Twist
+Smooth L1 loss + AdamW update
 ```
 
-The controller learns from the collected human commands. It does not calculate collision avoidance using a fixed rule. It predicts velocity commands based on patterns learned from recorded episodes.
+## 6. How training works
 
-## Data collector
+Training is **supervised imitation learning**:
 
-The data_collector node should:
+1. The collector records the robot's sensor and goal/path features.
+2. The target is the Nav2 command issued at the same moment.
+3. The script creates 20-sample windows.
+4. The CfC model reads each window and predicts two velocity values.
+5. The prediction is compared with the recorded Nav2 command.
+6. The model weights are updated so the prediction becomes closer to Nav2.
+7. The checkpoint with the lowest validation loss is saved.
 
-1. Subscribe to /scan.
-2. Convert LiDAR readings into 18 distance sectors.
-3. Subscribe to /odom for current robot velocity.
-4. Subscribe to /cmd_vel for the human-generated target velocity.
-5. Collect one [dt, curr_v, curr_w, sector_0...sector_17] feature vector every 0.05 seconds.
-6. Save the corresponding [cmd_v, cmd_w] target.
-7. Continue until Ctrl+C.
-8. Save the episode as record_data/ep_001.npz, ep_002.npz, and so on.
-9. The saved format is:
-
-```
-X.shape = (number_of_steps, 21)
-y.shape = (number_of_steps, 2)
-```
-
-Example:
-
-```
-X: [dt, curr_v, curr_w, 18 LiDAR sectors]
-y: [cmd_v, cmd_w]
-```
-
-One important issue: standard TurtleBot3 teleoperation usually publishes `geometry_msgs/msg/Twist`, while the current collector subscribes to `TwistStamped`.
-If `/cmd_vel` is a normal Twist topic, change:
-
-```
-from geometry_msgs.msg import Twist
-```
-
-and:
-
-```
-self.create_subscription(Twist, "/cmd_vel", self.cmd_cb, 10)
-```
-
-## Collected-data viewing script
-
-`inspect_npz.py` should inspect and verify saved data:
-
-- Print X and y shapes.
-- Print their data types.
-- Check for NaN or infinite values.
-- Print the minimum and maximum values.
-- Plot the recorded cmd_v and cmd_w.
-- Plot the robot's current velocity.
-- Plot a selected LiDAR episode.
-
-`visual_data.py` can provide richer visualization:
-
-- LiDAR distance sectors.
-- Linear velocity over time.
-- Angular velocity over time.
-- Training targets versus current odometry.
-- Episode length and signal ranges.
-
-Typical run:
-
-```
-python3 scripts/inspect_npz.py record_data/ep_001.npz
-python3 scripts/visual_data.py
-```
-
-## Training script
-
-`scripts/train.py` should:
-
-1. Find all record_data/ep_*.npz episodes.
-2. Split episodes into training and validation sets.
-3. Convert each episode into windows with 20 steps.
-4. Load batches using DataLoader.
-5. Send each input window to ObstacleCfCModel.
-6. Calculate SmoothL1Loss.
-7. Update model parameters with AdamW.
-8. Calculate separate cmd_v and cmd_w MAE values.
-9. Save the checkpoint with the lowest validation loss.
-10. Save a training and validation graph.
-
-```
-colcon build --packages-select robot_lnn
-source install/setup.bash
-python3 src/robot_lnn/scripts/train.py
-```
-
-The main saved files will be:
-
-```
-runs/cfc_autoncp_best.pt
-runs/loss_curve.png
-```
-
-## Run the controller
-
-Start the simulation or robot and confirm the required sensor topics are
-active. Ensure no other node is publishing competing commands to `/cmd_vel`.
-Then, in a terminal with ROS, the virtual environment, `PYTHONPATH`, and the
-workspace overlay sourced, run:
-
-```bash
-ros2 run robot_lnn lnn_controller
-```
-
-A successful checkpoint load looks like:
-
-```text
-[INFO] [LNN_controller]: Loaded cfc_odom_scan.pt on cuda @ 10.0 Hz
-```
-
-This confirms the checkpoint loaded and reports the selected device and
-control frequency; it does not by itself confirm that sensor topics are
-arriving or that the robot is moving.
-
-The controller accepts ROS parameters. For example, start with conservative
-limits in simulation and adjust them for the robot:
-
-```bash
-ros2 run robot_lnn lnn_controller --ros-args \
-  -p control_hz:=10.0 \
-  -p max_v:=0.15 \
-  -p max_w:=0.5 \
-  -p stop_dist:=0.22
-```
-
-Available parameters in the current controller:
-
-| Parameter | Default | Purpose |
-|---|---:|---|
-| `control_hz` | `10.0` | Inference and command publication rate |
-| `max_v` | `0.8` | Upper limit for forward linear velocity |
-| `max_w` | `1.0` | Absolute angular velocity limit |
-| `lidar_max_range` | `3.5` | LiDAR distance used for sector normalization |
-| `stop_dist` | `0.22` | Front-obstacle guard threshold in meters |
-| `sensor_timeout` | `0.5` | Age after which sensor data is treated as stale |
-| `cmd_frame_id` | `base_link` | `TwistStamped` command frame |
-
-The default speed limits are parameters, not validated safety ratings. Set
-limits appropriate for your platform and test in simulation before using a
-physical robot.
-
-
-
-To reduce the linear-velocity error, I’d try these in order:
-
-Find where the error happens. The plots look fairly close during steady speeds; the bigger differences appear around starts, stops, and speed changes. Compare cmd_v errors separately for transitions and steady sections. If the error is mostly a delay, adding more epochs probably won’t fix it.
-
-Align training and evaluation. train.py trains on 20-step windows with a fresh hidden state, while eval_rollout.py carries state across the episode. Make those behaviors consistent before comparing model changes.
-
-Improve command/sensor timing. The collector samples the latest /scan, /odom, and /cmd_vel independently. If those messages arrive at different times, the training pair may associate a command with slightly stale sensor data. Record timestamps and pair measurements closely in time.
-
-Give the model path context. The current goal features are distance and final-yaw error; they don’t describe the planned route. Nav2’s forward speed depends on path curvature and obstacles. A lookahead point from the Nav2 plan, expressed in the robot frame, could help. Add it consistently to collection, training, evaluation, and inference, then retrain.
-
-Collect more varied examples. Include straight driving, curves, obstacle approaches, deceleration, and goal arrival. Check that the dataset isn’t dominated by one speed pattern. Keep whole episodes separated between training, validation, and your separate test set.
-
-Only then tune the loss. If cmd_v remains worse, try giving its loss a bit more weight, but compare against the existing loss on validation data. Don’t repeatedly tune against the test episodes.
-
-Don’t clip the distance or heading features to zero inside Nav2’s goal tolerance; retain the measurements and check that the recorded velocity targets show the desired stopping behavior.
+The model has a hidden state, so it can remember recent motion. The state
+allows the network to use time history instead of treating every sensor sample
+as an isolated case.

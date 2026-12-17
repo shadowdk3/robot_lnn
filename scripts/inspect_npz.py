@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 
-INPUT_FEATURES = 23
+INPUT_FEATURES = 32
 OUTPUT_FEATURES = 2
 NUM_LIDAR_SECTORS = 18
 
@@ -105,7 +105,7 @@ def main() -> int:
             description="Validate robot_lnn training episode arrays and feature ranges."
     )
     
-    default_dir = Path(__file__).resolve().parents[1] / "record_data" / "odom_scan_head_goal"
+    default_dir = Path(__file__).resolve().parents[1] / "record_data" / "lnn_data_smooth" / "clean_data"
     parser.add_argument(
         "path",
         nargs="?",
