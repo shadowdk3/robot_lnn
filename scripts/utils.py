@@ -48,6 +48,10 @@ def get_package_folder(
     return target
 
 def yaw_from_quat(x: float, y: float, z: float, w: float) -> float:
+    """
+    Converts a ROS orientation quaternion (x, y, z, w) into a 2D yaw angle (in radians) 
+    for the goal pose, robot pose (amcl_pose), or fallback path end pose.
+    """
     siny_cosp = 2.0 * (w * z + x * y)
     cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
     return math.atan2(siny_cosp, cosy_cosp)
@@ -55,109 +59,168 @@ def yaw_from_quat(x: float, y: float, z: float, w: float) -> float:
 def _wrap_pi(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
-# 找離機器人最近的 path point。
-# 從最近點開始，沿著 path 累加距離。
-# 在累積距離達到 0.3m、0.6m、1.0m 時取點。
-# 如果兩點間距跨過目標距離，做線性插值。
-# Path 太短時，重複最後一點。
-# 每個點的 heading 使用相鄰 path point 的切線：
-# heading = atan2(next_y - current_y, next_x - current_x)
 def compute_path_lookahead(
     path,
     robot_pose: tuple[float, float, float],
     distances: tuple[float, ...] = (0.3, 0.6, 1.0),
     lookahead_max_dist: float = 1.0,
 ) -> np.ndarray:
-    """Return [x, y, heading] for each path distance in the robot frame."""
+    """
+    Return [x, y, heading] for each path distance in the robot frame.
+    
+    Samples/interpolates lookahead points at 0.3m, 0.6m, and 1.0m along self.latest_plan 
+    in the robot's local frame, returning 9 values ([x, y, heading] for each of the 3 distances) 
+    heading = atan2(next_y - current_y, next_x - current_x)
+    """
+    
+    # Reject an empty distance list or negative distances.
     if not distances or any(distance < 0.0 for distance in distances):
         raise ValueError("lookahead distances must be non-negative")
+    
+    # The normalization distance must be positive.
     if lookahead_max_dist <= 0.0:
         raise ValueError("lookahead_max_dist must be positive")
 
+    # Get the path pose list from the Nav2 Path message.
     poses = getattr(path, "poses", [])
+    # A path needs at least two poses to define a direction.
     if len(poses) < 2:
+        # Return zeros when no usable path exists.
         return np.zeros(len(distances) * 3, dtype=np.float32)
 
+    # Extract all path x/y positions into a NumPy array.
     points = np.asarray([
         [pose.pose.position.x, pose.pose.position.y]
         for pose in poses
     ], dtype=np.float64)
+    
+    # Reject paths containing NaN or infinite coordinates.
     if not np.isfinite(points).all():
+        # Return zeros for invalid path data.
         return np.zeros(len(distances) * 3, dtype=np.float32)
 
+    # Unpack robot position and yaw.
     rx, ry, robot_yaw = robot_pose
+    # Reject invalid robot pose values.
     if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(robot_yaw)):
+        # Return zeros when the robot pose is invalid.
         return np.zeros(len(distances) * 3, dtype=np.float32)
 
+    # Store robot position as a two-dimensional point.
     robot_xy = np.array([rx, ry], dtype=np.float64)
+    # Precompute robot-frame rotation values.
     cos_yaw = math.cos(robot_yaw)
     sin_yaw = math.sin(robot_yaw)
         
+    # Initialize the closest path segment information.
     closest_segment = 0
     closest_projection = points[0]
     closest_distance_sq = float("inf")
 
+    # Search every path segment for the closest point to the robot.
     for segment_idx in range(len(points) - 1):
+        
+        # Get the segment start and end points.
         start = points[segment_idx]
         end = points[segment_idx + 1]
+        
+        # Calculate the segment vector.
         segment = end - start
+        
+        # Calculate the squared segment length.
         segment_sq = float(np.dot(segment, segment))
+        # Skip zero-length path segments.
         if segment_sq <= 1e-12:
             continue
 
+        # Project the robot onto the segment.
         ratio = float(np.dot(robot_xy - start, segment) / segment_sq)
+        #  Keep the projection between the segment endpoints.
         ratio = float(np.clip(ratio, 0.0, 1.0))
+        # Calculate the projected point.
         projection = start + ratio * segment
+        # Calculate squared distance from robot to projection.
         distance_sq = float(np.sum((robot_xy - projection) ** 2))
 
+        # Keep this segment if it is the closest so far.
         if distance_sq < closest_distance_sq:
             closest_segment = segment_idx
             closest_projection = projection
             closest_distance_sq = distance_sq
 
+    # Start the remaining path at the closest projection.
     prefix_points = np.vstack(
         [closest_projection, points[closest_segment + 1:]]
     )
 
+    # Store the computed lookahead features.
     features = []
+    
+    # Process each requested lookahead distance.
     for target_distance in distances:
+        # Reset traveled distance for each lookahead point.
         traveled = 0.0
+        # Default to the final path point.
         point = prefix_points[-1]
+        # Default heading to zero.
         heading = 0.0
 
+        # Walk through remaining path segments.
         for segment_idx in range(len(prefix_points) - 1):
+            # Get the current segment endpoints.
             start = prefix_points[segment_idx]
             end = prefix_points[segment_idx + 1]
+            
+            # Calculate the segment vector.
             segment = end - start
+            
+            # Calculate current segment length.
             segment_length = float(np.linalg.norm(segment))
+            
+            # Skip zero-length segments.
             if segment_length <= 1e-12:
                 continue
 
+            # Check whether target distance lies on this segment.
             if traveled + segment_length >= target_distance:
+                # Calculate interpolation ratio inside the segment.
                 ratio = (target_distance - traveled) / segment_length
+                # Interpolate the lookahead point.
                 point = start + ratio * segment
+                # Use the segment direction as path heading.
                 heading = math.atan2(segment[1], segment[0])
                 break
 
+            # Add this segment length to traveled distance.
             traveled += segment_length
         else:
+            # If the path ends before target distance, use the final point.
             point = prefix_points[-1]
+            
+            # Use the final segment direction when possible.
             if len(prefix_points) >= 2:
                 segment = prefix_points[-1] - prefix_points[-2]
                 heading = math.atan2(segment[1], segment[0])
 
+        # Calculate map-frame vector from robot to lookahead point.
         dx = point[0] - rx
         dy = point[1] - ry
+        
+        # Rotate the vector into the robot frame.
         x_robot = dx * cos_yaw + dy * sin_yaw
         y_robot = -dx * sin_yaw + dy * cos_yaw
+        
+        # Convert path heading into robot-relative heading.
         heading_robot = _wrap_pi(heading - robot_yaw)
 
+        # Normalize x and clip to [-1, 1].
         features.extend([
             float(np.clip(x_robot / lookahead_max_dist, -1.0, 1.0)),
             float(np.clip(y_robot / lookahead_max_dist, -1.0, 1.0)),
             float(np.clip(heading_robot / math.pi, -1.0, 1.0)),
         ])
 
+    # Convert the feature list to a float32 array.
     return np.asarray(features, dtype=np.float32)
 
 def compute_goal_xy_raw_norm(
@@ -165,6 +228,11 @@ def compute_goal_xy_raw_norm(
     goal_xy: tuple[float, float, float],
     goal_max_dist: float = 5.0
 ) -> tuple[float, float]:
+    """
+    Computes the robot-frame goal distance and heading relative to self.robot_pose and self.goal_xy,
+    normalized using self.goal_max_dist.
+    """
+    
     rx, ry, robot_yaw = robot_pose
     gx, gy, goal_yaw = goal_xy
     
@@ -172,18 +240,8 @@ def compute_goal_xy_raw_norm(
     dy = gy - ry
     dist_m = math.hypot(dx, dy)
 
-    # cos_y = math.cos(robot_yaw)
-    # sin_y = math.sin(robot_yaw)
-    # x_robot = dx * cos_y + dy * sin_y
-    # y_robot = -dx * sin_y + dy * cos_y
-
-    # goal_x_norm = float(np.clip(x_robot / self.goal_max_dist, -1.0, 1.0))
-    # goal_y_norm = float(np.clip(y_robot / self.goal_max_dist, -1.0, 1.0))
-    
-    # goal_dist_norm = float(np.clip(dist_m / getattr(self, "goal_max_dist", 5.0), 0.0, 1.0))
     goal_dist_norm = float(np.clip(dist_m / goal_max_dist, 0.0, 1.0))
     
-    # goal_yaw = math.atan2(dy, dx)
     heading_diff = _wrap_pi(goal_yaw - robot_yaw)
     goal_heading_norm = float(np.clip(heading_diff / math.pi, -1.0, 1.0))
     

@@ -195,3 +195,20 @@ Training is **supervised imitation learning**:
 The model has a hidden state, so it can remember recent motion. The state
 allows the network to use time history instead of treating every sensor sample
 as an isolated case.
+
+## 7. Record training data
+
+Start Nav2 and the simulation, then run:
+
+```bash
+ros2 run robot_lnn data_collector
+```
+
+Send Nav2 goals and let the robot navigate. Stop the collector with Ctrl+C.
+The node saves episodes as:
+
+```text
+src/robot_lnn/record_data/ep_001.npz
+src/robot_lnn/record_data/ep_002.npz
+```
+
