@@ -23,9 +23,8 @@ class TrainConfig:
     seed: int = 42
     seq_len: int = 20
     stride: int = 1
-    batch_size: int = 64
-    epochs: int = 40
-    # epochs: int = 25
+    batch_size: int = 32
+    epochs: int = 25
     lr: float = 1e-3
     min_lr: float = 1e-5
     weight_decay: float = 1e-4
@@ -33,7 +32,7 @@ class TrainConfig:
     smooth_l1_beta: float = 0.1
     smoothness_weight: float = 0.01  # set > 0 (e.g., 0.02) to penalize jerky step changes
     cmd_weights: tuple[float, float] = (1.0, 1.2)  # (cmd_v, cmd_w) 權重
-    val_episodes: int = 3
+    val_episodes: int = 1
     in_features: int = 32
     out_features: int = 2
     cfc_units: int = 32
@@ -186,8 +185,8 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train_subdir = cfg.record_dir / "train"
-    val_subdir = cfg.record_dir / "val"
+    train_subdir = cfg.record_dir / "train" / "straight"
+    val_subdir = cfg.record_dir / "val" / "straight"
     
     if train_subdir.is_dir() and val_subdir.is_dir():
         train_paths = _collect_npz_episodes(train_subdir)

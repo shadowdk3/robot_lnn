@@ -39,6 +39,7 @@ class LNNController(Node):
 
         self._csv_file = open(csv_path, mode="w", newline="", encoding="utf-8")
         self._csv_writer = csv.writer(self._csv_file)
+        feature_headers = [f"f{i}" for i in range(32)]
         self._csv_writer.writerow([
             "stamp_sec",
             "dt",
@@ -50,21 +51,22 @@ class LNNController(Node):
             "raw_w",
             "cmd_v",
             "cmd_w",
+            *feature_headers,
         ])
         self.get_logger().info(f"Logging control data to: {csv_path}")
 
         default_ckpt = str(
             Path(get_package_share_directory("robot_lnn"))
             / "models"
-            / "cfc_autoncp_best_smoothness_weight_005.pt"
+            / "cfc_autoncp_best_straight_only.pt"
         )
                 
         self.declare_parameter("goal_tolerance", 0.18)
         self.declare_parameter("ckpt_path", default_ckpt)
-        self.declare_parameter("control_hz", 10.0)
+        self.declare_parameter("control_hz", 20.0)
         self.declare_parameter("max_v", 0.8)        # TurtleBot3 Burger safe cap (adjust to 0.26 for Waffle)
         self.declare_parameter("max_w", 1.0)
-        self.declare_parameter("lidar_max_range", 3.5)
+        self.declare_parameter("lidar_max_range", 5.0)
         self.declare_parameter("stop_dist", 0.22)    # Emergency front stop threshold (m)
         self.declare_parameter("sensor_timeout", 0.5)
         self.declare_parameter("cmd_frame_id", "base_link")
@@ -180,6 +182,7 @@ class LNNController(Node):
                 self.hx = None
             self.goal_xy = new_goal
             self.has_explicit_goal_pose = True
+            self.goal_reached = False
             
     def _publish_stop(self) -> None:
         msg = TwistStamped()
@@ -466,8 +469,8 @@ class LNNController(Node):
         raw_w = float(pred[0, -1, 1].item())
 
         # 6. 近障減速與急停安全包絡
-        stop_dist = max(float(getattr(self, "stop_dist", 0.45)), 0.45)
-        slowdown_dist = max(float(getattr(self, "slowdown_dist", 0.75)), stop_dist + 0.15)
+        stop_dist = max(float(getattr(self, "stop_dist", 0.22)), 0.22)
+        slowdown_dist = max(float(getattr(self, "slowdown_dist", 0.45)), stop_dist + 0.15)
 
         cmd = TwistStamped()
         cmd.header.stamp = now.to_msg()
@@ -493,6 +496,7 @@ class LNNController(Node):
         )
         
         stamp_sec = now.nanoseconds * 1e-9
+        feat_values = [f"{float(v):.6f}" for v in feat]
         self._csv_writer.writerow([
             f"{stamp_sec:.6f}",
             f"{dt:.6f}",
@@ -504,6 +508,7 @@ class LNNController(Node):
             f"{raw_w:.4f}",
             f"{cmd.twist.linear.x:.4f}",
             f"{cmd.twist.angular.z:.4f}",
+            *feat_values,
         ])
     
         self.cmd_pub.publish(cmd)

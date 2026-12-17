@@ -60,7 +60,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
 
 from scripts import utils
-
+import csv
 
 class ObstacleDataCollector(Node):
     """Collect 32-dim navigation features (X) and velocity targets (y) from Nav2."""
@@ -111,6 +111,26 @@ class ObstacleDataCollector(Node):
 
         self.samples_X: list[np.ndarray] = []
         self.samples_y: list[np.ndarray] = []
+        
+        # 初始化 CSV 檔案與標題列（20 Hz 即時寫入全部 32 維特徵）
+        out_npz = Path(self.save_path)
+        out_npz.parent.mkdir(parents=True, exist_ok=True)
+        self.csv_path = out_npz.with_suffix(".csv")
+        self._csv_file = open(self.csv_path, "w", newline="", encoding="utf-8")
+        self._csv_writer = csv.writer(self._csv_file)
+        
+        feature_headers = [f"f{i}" for i in range(32)]
+        self._csv_writer.writerow([
+            "stamp_sec",
+            "dt",
+            "goal_dist_m",
+            "front_min_m",
+            "curr_v",
+            "curr_w",
+            "cmd_v",
+            "cmd_w",
+            *feature_headers,
+        ])
 
         # Subscriptions
         self.create_subscription(LaserScan, "/scan", self.scan_cb, 10)
@@ -202,13 +222,15 @@ class ObstacleDataCollector(Node):
         ):
             return
 
-        now = time.monotonic()
+        now = self.get_clock().now()
+        now_mono = time.monotonic()
+        
         dt = (
             self.sample_period
             if self.last_t is None
-            else max(1e-3, min(0.5, now - self.last_t))
+            else max(1e-3, min(0.5, now_mono - self.last_t))
         )
-        self.last_t = now
+        self.last_t = now_mono
 
         goal_dist_norm, goal_heading_norm = utils.compute_goal_xy_raw_norm(
             self.robot_pose,
@@ -248,27 +270,68 @@ class ObstacleDataCollector(Node):
         if feat.shape[0] != 32 or not (np.isfinite(feat).all() and np.isfinite(target).all()):
             self.get_logger().warn("Invalid or non-finite feature/target detected; skipping sample.")
             return
+        
+        rx, ry, _ = self.robot_pose
+        gx, gy, _ = self.goal_xy
+        goal_dist_m = math.hypot(gx - rx, gy - ry)
+        # f3:21 是歸一化後的扇區距離（0..1），乘上 max_range 還原為公尺
+        front_min_m = float(np.min(self.latest_sectors) * self.max_range)
+        feat_values = [f"{float(v):.6f}" for v in feat]
+        
+        stamp_sec = now.nanoseconds * 1e-9
+        self._csv_writer.writerow([
+            f"{stamp_sec:.6f}",
+            f"{dt:.6f}",
+            f"{goal_dist_m:.4f}",
+            f"{front_min_m:.4f}",
+            f"{self.curr_v:.4f}",
+            f"{self.curr_w:.4f}",
+            f"{self.cmd_v:.4f}",
+            f"{self.cmd_w:.4f}",
+            *feat_values,
+        ])
 
         # Separate debug log for goal [dist_norm, heading_norm] and lookahead [x, y, heading]
-        self.get_logger().info(
-            f"\n[Goal & Lookahead]\n"
-            f"  goal (dist, heading) : [{goal_feat[0]:+.3f}, {goal_feat[1]:+.3f}]\n"
-            f"  0.3m (x, y, heading) : [{la_03[0]:+.3f}, {la_03[1]:+.3f}, {la_03[2]:+.3f}]\n"
-            f"  0.6m (x, y, heading) : [{la_06[0]:+.3f}, {la_06[1]:+.3f}, {la_06[2]:+.3f}]\n"
-            f"  1.0m (x, y, heading) : [{la_10[0]:+.3f}, {la_10[1]:+.3f}, {la_10[2]:+.3f}]\n"
-            f"  cmd  (v, w)          : [{self.cmd_v:+.3f}, {self.cmd_w:+.3f}]"
-        )
+        # self.get_logger().info(
+        #     f"\n[Goal & Lookahead]\n"
+        #     f"  goal (dist, heading) : [{goal_feat[0]:+.3f}, {goal_feat[1]:+.3f}]\n"
+        #     f"  0.3m (x, y, heading) : [{la_03[0]:+.3f}, {la_03[1]:+.3f}, {la_03[2]:+.3f}]\n"
+        #     f"  0.6m (x, y, heading) : [{la_06[0]:+.3f}, {la_06[1]:+.3f}, {la_06[2]:+.3f}]\n"
+        #     f"  1.0m (x, y, heading) : [{la_10[0]:+.3f}, {la_10[1]:+.3f}, {la_10[2]:+.3f}]\n"
+        #     f"  cmd  (v, w)          : [{self.cmd_v:+.3f}, {self.cmd_w:+.3f}]"
+        # )
 
         self.samples_X.append(feat)
         self.samples_y.append(target)
 
+        # count = len(self.samples_X)
+        # if count % self.log_every_n_steps == 0:
+        #     self.get_logger().info(
+        #         f"Recorded {count} steps | v={self.cmd_v:.2f}, w={self.cmd_w:.2f}, goal_dist_norm={goal_dist_norm:.2f}"
+        #     )
+
         count = len(self.samples_X)
+        if count % 20 == 0:  # ~1s at 20 Hz，避免緩衝區累積太久
+            self._csv_file.flush()
+
         if count % self.log_every_n_steps == 0:
             self.get_logger().info(
+                f"\n[Goal & Lookahead]\n"
+                f"  goal (dist, heading) : [{goal_feat[0]:+.3f}, {goal_feat[1]:+.3f}]\n"
+                f"  0.3m (x, y, heading) : [{la_03[0]:+.3f}, {la_03[1]:+.3f}, {la_03[2]:+.3f}]\n"
+                f"  0.6m (x, y, heading) : [{la_06[0]:+.3f}, {la_06[1]:+.3f}, {la_06[2]:+.3f}]\n"
+                f"  1.0m (x, y, heading) : [{la_10[0]:+.3f}, {la_10[1]:+.3f}, {la_10[2]:+.3f}]\n"
+                f"  cmd  (v, w)          : [{self.cmd_v:+.3f}, {self.cmd_w:+.3f}]\n"
                 f"Recorded {count} steps | v={self.cmd_v:.2f}, w={self.cmd_w:.2f}, goal_dist_norm={goal_dist_norm:.2f}"
             )
-
+            
+    def close_csv(self):
+        if hasattr(self, "_csv_file") and self._csv_file and not self._csv_file.closed:
+            self._csv_file.flush()
+            self._csv_file.close()
+            
     def save(self):
+        self.close_csv()
         if len(self.samples_X) == 0:
             self.get_logger().warn("No samples recorded; nothing saved.")
             return
@@ -276,8 +339,10 @@ class ObstacleDataCollector(Node):
         y = np.stack(self.samples_y, axis=0)
         Path(self.save_path).parent.mkdir(parents=True, exist_ok=True)
         np.savez(self.save_path, X=X, y=y)
-        self.get_logger().info(f"Saved {len(X)} steps to {self.save_path}")
-
+        out_npz = Path(self.save_path)
+        out_npz.parent.mkdir(parents=True, exist_ok=True)
+        # self.get_logger().info(f"Saved {len(X)} steps to {self.save_path}")
+        self.get_logger().info(f"Saved {len(X)} steps to {out_npz} and {self.csv_path}")
 
 def get_next_episode_index(record_dir: Path, prefix: str = "ep_") -> int:
     pattern = re.compile(rf"^{re.escape(prefix)}(\d+)\.npz$")
