@@ -45,7 +45,6 @@ def generate_launch_description():
                 PythonLaunchDescriptionSource(
                     os.path.join(
                         get_package_share_directory("turtlebot3_navigation2"),    # for data collect and normal nav
-                        # get_package_share_directory("robot_lnn"),      # for lnn model
                         "launch",
                         "navigation2.launch.py",
                     )
