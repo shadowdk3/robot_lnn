@@ -14,6 +14,7 @@ import numpy as np
 import sys 
 import csv
 from datetime import datetime
+from collections import deque
 
 # train.py serializes TrainConfig while running as the "__main__" module.
 # Register the equivalent class name here so older checkpoints can be loaded.
@@ -58,10 +59,10 @@ class LNNController(Node):
         default_ckpt = str(
             Path(get_package_share_directory("robot_lnn"))
             / "models"
-            / "cfc_autoncp_best_straight_only.pt"
+            / "cfc_autoncp_best.pt"
         )
                 
-        self.declare_parameter("goal_tolerance", 0.18)
+        self.declare_parameter("goal_tolerance", 0.25)
         self.declare_parameter("ckpt_path", default_ckpt)
         self.declare_parameter("control_hz", 20.0)
         self.declare_parameter("max_v", 0.8)        # TurtleBot3 Burger safe cap (adjust to 0.26 for Waffle)
@@ -91,7 +92,8 @@ class LNNController(Node):
         self.lookahead_max_dist = float(self.get_parameter("lookahead_max_dist").value)
         self.goal_tolerance = float(self.get_parameter("goal_tolerance").value)
         self.goal_reached = False
-
+        self.goal_dist_hist: deque[float] = deque(maxlen=5)  # 20Hz 下約 0.25s 視窗
+        
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model, self.ckpt_cfg = load_model(ckpt_path, self.device)
         self.in_features = int(getattr(self.ckpt_cfg, "in_features", 32))
@@ -183,6 +185,7 @@ class LNNController(Node):
             self.goal_xy = new_goal
             self.has_explicit_goal_pose = True
             self.goal_reached = False
+            self.goal_dist_hist.clear()
             
     def _publish_stop(self) -> None:
         msg = TwistStamped()
@@ -427,15 +430,22 @@ class LNNController(Node):
             return
 
         # 3. 抵達目標停機
-        goal_tolerance = float(getattr(self, "goal_tolerance", 0.18))
+        goal_tolerance = float(getattr(self, "goal_tolerance", 0.25))
         rx, ry, _ = self.robot_pose
         gx, gy, _ = self.goal_xy
-        goal_dist_m = math.hypot(gx - rx, gy - ry)
-
-        if goal_dist_m <= goal_tolerance:
-            if not getattr(self, "goal_reached", False):
+        raw_goal_dist_m = math.hypot(gx - rx, gy - ry)
+        self.goal_dist_hist.append(raw_goal_dist_m)
+        # goal_dist_m = math.hypot(gx - rx, gy - ry)
+        goal_dist_m = sum(self.goal_dist_hist) / len(self.goal_dist_hist)
+        stop_eps = 1e-3
+        
+        if self.goal_reached or goal_dist_m <= (goal_tolerance + stop_eps):
+            if not self.goal_reached:
+                # self.get_logger().info(
+                #     f"Goal reached (dist={goal_dist_m:.3f} m <= {goal_tolerance:.3f} m); stopping."
+                # )
                 self.get_logger().info(
-                    f"Goal reached (dist={goal_dist_m:.3f} m <= {goal_tolerance:.3f} m); stopping."
+                    f"Goal reached (smooth={goal_dist_m:.4f} m, raw={raw_goal_dist_m:.4f} m <= {goal_tolerance:.3f} m); stopping."
                 )
                 self.goal_reached = True
                 self.hx = None
@@ -471,29 +481,46 @@ class LNNController(Node):
         # 6. 近障減速與急停安全包絡
         stop_dist = max(float(getattr(self, "stop_dist", 0.22)), 0.22)
         slowdown_dist = max(float(getattr(self, "slowdown_dist", 0.45)), stop_dist + 0.15)
-
+        near_goal_band = max(goal_tolerance + 0.20, 0.45)
+        min_approach_v = 0.07
+        
         cmd = TwistStamped()
         cmd.header.stamp = now.to_msg()
         cmd.header.frame_id = self.cmd_frame_id
-
+        mode = "MODEL"
+        
         if front_min_m < stop_dist:
+            mode = "STOP_TURN"
             cmd.twist.linear.x = 0.0
             turn_w = raw_w if abs(raw_w) > 0.35 else 0.60
             cmd.twist.angular.z = float(np.clip(turn_w, -self.max_w, self.max_w))
         elif front_min_m < slowdown_dist:
+            mode = "SLOW"
             ratio = (front_min_m - stop_dist) / (slowdown_dist - stop_dist)
             v_cap = max(0.05, self.max_v * float(np.clip(ratio, 0.0, 1.0)))
             cmd.twist.linear.x = float(np.clip(raw_v, 0.0, v_cap))
             cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
         else:
-            cmd.twist.linear.x = float(np.clip(raw_v, 0.0, self.max_v))
+            v_cmd = float(np.clip(raw_v, 0.0, self.max_v))
+            if goal_tolerance < goal_dist_m <= near_goal_band and front_min_m > (stop_dist + 0.12):
+                if v_cmd < min_approach_v:
+                    mode = "NEAR_GOAL"
+                    v_cmd = min_approach_v
+                # v_cmd = max(v_cmd, min_approach_v)
+            cmd.twist.linear.x = v_cmd
             cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
 
         self.get_logger().info(
-            f"dist={goal_dist_m:.2f}m front={front_min_m:.2f}m "
+            f"[{mode}] dist={goal_dist_m:.2f}m (raw={raw_goal_dist_m:.2f}m) front={front_min_m:.2f}m "
             f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})",
             throttle_duration_sec=1.0,
         )
+        
+        # self.get_logger().info(
+        #     f"dist={goal_dist_m:.2f}m front={front_min_m:.2f}m "
+        #     f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})",
+        #     throttle_duration_sec=1.0,
+        # )
         
         stamp_sec = now.nanoseconds * 1e-9
         feat_values = [f"{float(v):.6f}" for v in feat]
