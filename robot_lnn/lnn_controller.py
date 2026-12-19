@@ -1,7 +1,6 @@
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
-from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TwistStamped, PoseWithCovarianceStamped, PoseStamped
 from nav_msgs.msg import Odometry, Path as NavPath
 import math
@@ -77,7 +76,6 @@ class LNNController(Node):
         self.declare_parameter("cmd_frame_id", "base_link")
         self.declare_parameter("fallback_goal_from_plan", True)
         self.declare_parameter("num_sectors", 18)
-        self.declare_parameter("max_range", 5.0)
         self.declare_parameter("goal_max_dist", 5.0)
         self.declare_parameter("lookahead_max_dist", 1.0)
 
@@ -91,7 +89,6 @@ class LNNController(Node):
         self.cmd_frame_id = str(self.get_parameter("cmd_frame_id").value)
         self.fallback_goal_from_plan = bool(self.get_parameter("fallback_goal_from_plan").value)
         self.num_sectors = int(self.get_parameter("num_sectors").value)
-        self.max_range = float(self.get_parameter("max_range").value)
         self.goal_max_dist = float(self.get_parameter("goal_max_dist").value)
         self.lookahead_max_dist = float(self.get_parameter("lookahead_max_dist").value)
         self.goal_tolerance = float(self.get_parameter("goal_tolerance").value)
@@ -112,10 +109,10 @@ class LNNController(Node):
         self.last_scan_time = None
         self.last_odom_time = None
         self.last_tick_time = None
+        self._event_last_logged_sec: dict[str, float] = {}
         
         self.create_subscription(LaserScan, "/scan", self.scan_cb, 10)
         self.create_subscription(Odometry, "/odom", self.odom_cb, 10)
-        # self.create_subscription(TwistStamped, "/cmd_vel_nav", self.nav_cb, 10)
         self.create_subscription(PoseStamped, "/goal_pose", self.goal_cb, 10)
         self.create_subscription(
             PoseWithCovarianceStamped, "/amcl_pose", self.amcl_cb, 10
@@ -125,21 +122,48 @@ class LNNController(Node):
         self.cmd_pub = self.create_publisher(TwistStamped, "/cmd_vel", 10)
         
         self.timer = self.create_timer(1.0 / self.control_hz, self._control_loop)
-        self.get_logger().info(f"Loaded {ckpt_path.name} on {self.device} @ {self.control_hz} Hz")
         
-    def _log_goal_event(self, text: str) -> None:
-        self.get_logger().info(text)
-        stamp = self.get_clock().now().nanoseconds * 1e-9
-        self._event_log_file.write(f"[{stamp:.6f}] {text}\n")
-        self._event_log_file.flush()
+        self._log_goal_event(
+            text = f"Loaded {ckpt_path.name} on {self.device} @ {self.control_hz} Hz"
+        )
+        
+    def _log_goal_event(
+        self,
+        text: str,
+        *,
+        level: str = "INFO",
+        throttle_duration_sec: float = 0.0,
+        throttle_key: str | None = None,
+        log_to_console: bool = True,
+    ) -> None:
+        now_sec = self.get_clock().now().nanoseconds * 1e-9
+        level_upper = level.upper()
+        key = throttle_key if throttle_key is not None else f"{level_upper}:{text}"
+
+        if throttle_duration_sec > 0.0:
+            last_sec = self._event_last_logged_sec.get(key)
+            if last_sec is not None and (now_sec - last_sec) < throttle_duration_sec:
+                return
+            self._event_last_logged_sec[key] = now_sec
+
+        logger = self.get_logger()
+        if log_to_console:
+            if level_upper == "WARN" or level_upper == "WARNING":
+                logger.warn(text)
+            elif level_upper == "ERROR":
+                logger.error(text)
+            else:
+                logger.info(text)
+
+        if getattr(self, "_event_log_file", None) is not None and not self._event_log_file.closed:
+            self._event_log_file.write(f"[{now_sec:.6f}] [{level_upper}] {text}\n")
+            self._event_log_file.flush()
     
     def scan_cb(self, msg: LaserScan):
         self.latest_scan = msg
         self.last_scan_time = self.get_clock().now()
         
     def odom_cb(self, msg: Odometry):
-        # self.curr_v = float(msg.twist.twist.linear.x)
-        # self.curr_w = float(msg.twist.twist.angular.z)
         self.latest_odom = msg
         self.last_odom_time = self.get_clock().now()
         
@@ -168,35 +192,9 @@ class LNNController(Node):
         self.goal_reached = False
         self.goal_dist_hist.clear()
         
-        self.get_logger().info(f"[New goal set][{source}]: {self.goal_xy}")
-        
-    #     gx, gy, gyaw = new_goal
-    #     goal_changed = (
-    #         self.goal_xy is None
-    #         or math.hypot(gx - self.goal_xy[0], gy - self.goal_xy[1]) > 0.05
-    #         or abs(math.atan2(math.sin(gyaw - self.goal_xy[2]), math.cos(gyaw - self.goal_xy[2]))) > 0.15
-    #     )
-
-    #     if goal_changed:
-    #         self.hx = None
-    #         self.last_tick_time = None
-    #         self.goal_dist_hist.clear()
-    #         self.goal_reached = False
-    #         self.goal_xy = new_goal
-    #         if is_explicit_goal:
-    #             self.has_explicit_goal_pose = True
-    #         self.get_logger().info(f"[New goal set][{source}]: {self.goal_xy}")
-    #     elif reset_if_unchanged:
-    #         # 僅在明確重送同一目標時才清狀態（例如手動重送 /goal_pose）
-    #         self.goal_dist_hist.clear()
-    #         self.goal_reached = False
-    #         self.goal_xy = new_goal
-    #         if is_explicit_goal:
-    #             self.has_explicit_goal_pose = True
-    #         self.get_logger().info(f"[Goal re-sent][{source}]: {self.goal_xy}")
-    #     else:
-    #         # Nav2 路徑微調但終點沒變：更新 yaw/座標即可，保留 goal_reached 與 hx
-    #         self.goal_xy = new_goal
+        self._log_goal_event(
+            text = f"[New goal set][{source}]: {self.goal_xy}"
+        )
             
     def plan_cb(self, msg: NavPath) -> None:
         if len(msg.poses) < 2:
@@ -214,11 +212,6 @@ class LNNController(Node):
                 new_goal = (gx, gy, gyaw), 
                 source = "plan_cb",
                 )
-            # if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
-            #     self.goal_xy = (gx, gy, gyaw)
-            #     self.goal_reached = False
-            #     self.goal_dist_hist.clear()
-            #     self.get_logger().info(f"[New goal set][plan_cb]: {self.goal_xy}")
 
                 
     def goal_cb(self, msg: PoseStamped) -> None:
@@ -232,19 +225,7 @@ class LNNController(Node):
             )
         self.has_explicit_goal_pose = True
         
-        # if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
-        #     new_goal = (gx, gy, gyaw)
-        #     if self.goal_xy is None or (
-        #         math.hypot(new_goal[0] - self.goal_xy[0], new_goal[1] - self.goal_xy[1])
-        #         > 0.05
-        #     ):
-        #         self.hx = None
-        #     self.goal_xy = new_goal
-        #     self.has_explicit_goal_pose = True
-        #     self.goal_reached = False
-        #     self.goal_dist_hist.clear()
-        #     self.get_logger().info(f"[New goal set][goal_cb]: {self.goal_xy}")
-            
+        
     def _publish_stop(self) -> None:
         msg = TwistStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -263,7 +244,7 @@ class LNNController(Node):
         ranges = np.clip(ranges, scan.range_min, self.lidar_max_range)
 
         # Split into 18 equal angular bins (20 deg each) -> take min per sector
-        bins = np.array_split(ranges, 18)
+        bins = np.array_split(ranges, self.num_sectors)
         sector_mins = np.array([float(np.min(b)) for b in bins], dtype=np.float32)
 
         # Front sectors (adjust indices if your 0-deg index is front vs rear)
@@ -304,155 +285,6 @@ class LNNController(Node):
             axis=0,
         )
         
-    # @torch.no_grad()
-    # def _control_loop(self) -> None:
-    #     now = self.get_clock().now()
-        
-    #     missing = [
-    #         name
-    #         for name, val in [
-    #             ("scan", self.latest_scan),
-    #             ("odom", self.latest_odom),
-    #             ("scan_time", self.last_scan_time),
-    #             ("odom_time", self.last_odom_time),
-    #             ("robot_pose", self.robot_pose),
-    #             ("goal_xy", self.goal_xy),
-    #             ("plan", self.latest_plan),
-    #         ]
-    #         if val is None
-    #     ]
-        
-    #     if (
-    #         self.latest_scan is None
-    #         or self.latest_odom is None
-    #         or self.last_scan_time is None
-    #         or self.last_odom_time is None
-    #         or self.robot_pose is None
-    #         or self.goal_xy is None
-    #         or self.latest_plan is None
-    #     ):
-    #         # if missing:
-    #         self.get_logger().info(
-    #             f"Waiting for inputs: {', '.join(missing)}",
-    #             throttle_duration_sec=2.0,
-    #         )
-            
-    #     # if self.latest_scan is None or self.latest_odom is None:
-    #         return
-        
-    #     scan_age = (now - self.last_scan_time).nanoseconds * 1e-9
-    #     odom_age = (now - self.last_odom_time).nanoseconds * 1e-9
-        
-    #     # check data time
-    #     if scan_age > self.sensor_timeout or odom_age > self.sensor_timeout:
-    #         self.get_logger().warn("Sensor timeout; stopping robot and resetting CfC state.")
-    #         self.hx = None
-    #         self._publish_stop()
-    #         return
-        
-    #     # Goal-reached stop guard (requires self.goal_tolerance and self.goal_reached in __init__)
-    #     goal_tolerance = float(getattr(self, "goal_tolerance", 0.18))
-    #     rx, ry, _ = self.robot_pose
-    #     gx, gy, _ = self.goal_xy
-    #     goal_dist_m = math.hypot(gx - rx, gy - ry)
-        
-    #     if goal_dist_m <= goal_tolerance:
-    #         if not getattr(self, "goal_reached", False):
-    #             self.get_logger().info(
-    #                 f"Goal reached (dist={goal_dist_m:.3f} m <= {goal_tolerance:.3f} m); stopping."
-    #             )
-    #             self.goal_reached = True
-    #             self.hx = None
-    #         self._publish_stop()
-    #         return
-        
-    #     # get time different between two data
-    #     dt = (
-    #         1.0 / self.control_hz
-    #         if self.last_tick_time is None
-    #         else (now - self.last_tick_time).nanoseconds * 1e-9
-    #     )
-        
-    #     # update time 
-    #     self.last_tick_time = now
-        
-    #     if dt <= 0.0 or dt > 0.5:
-    #         # Reset recurrent state if loop stalled
-    #         self.hx = None
-    #         dt = 1.0 / self.control_hz
-            
-    #     curr_v = float(self.latest_odom.twist.twist.linear.x)
-    #     curr_w = float(self.latest_odom.twist.twist.angular.z)
-    #     norm_sectors, front_min = self._extract_18_sectors(self.latest_scan)
-    #     front_min_m = front_min * self.lidar_max_range
-        
-    #     feat = self._build_32d_features(dt, curr_v, curr_w, norm_sectors)
-    #     if feat is None or feat.shape[0] != self.in_features or not np.isfinite(feat).all():
-    #         self.get_logger().warn(
-    #             f"Invalid feature vector (expected {self.in_features}); skipping step."
-    #         )
-    #         return
-        
-    #     # convert into tensor
-    #     x_tensor = torch.from_numpy(feat).view(1, 1, self.in_features).to(self.device)
-        
-    #     pred, self.hx = self.model(x_tensor, self.hx)
-    #     raw_v = float(pred[0, -1, 0].item())
-    #     raw_w = float(pred[0, -1, 1].item())
-        
-    #     # Safety envelope + emergency collision guard
-    #     cmd = TwistStamped()
-    #     cmd.header.stamp = self.get_clock().now().to_msg()
-    #     cmd.header.frame_id = self.cmd_frame_id
-
-    #     # if front_min_m < self.stop_dist:
-    #     #     cmd.twist.linear.x = 0.0
-    #     #     cmd.twist.angular.z = float(
-    #     #         np.clip(raw_w if abs(raw_w) > 0.2 else 0.6, -self.max_w, self.max_w)
-    #     #     )
-    #     # else:
-    #     #     cmd.twist.linear.x = float(np.clip(raw_v, 0.0, self.max_v))
-    #     #     cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
-
-    #     slowdown_dist = 0.55
-    #     stop_dist = max(self.stop_dist, 0.32)
-
-    #     if front_min_m < stop_dist:
-    #         cmd.twist.linear.x = 0.0
-    #         # 往障礙物反方向／較開闊的一側轉向（若 raw_w 方向太小則給一個明確轉向角速度）
-    #         turn_w = raw_w if abs(raw_w) > 0.35 else 0.65
-    #         cmd.twist.angular.z = float(np.clip(turn_w, -self.max_w, self.max_w))
-    #     elif front_min_m < slowdown_dist:
-    #         scale = (front_min_m - stop_dist) / (slowdown_dist - stop_dist)
-    #         v_cap = max(0.05, self.max_v * float(np.clip(scale, 0.0, 1.0)))
-    #         cmd.twist.linear.x = float(np.clip(raw_v, 0.0, v_cap))
-    #         cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
-    #     else:
-    #         cmd.twist.linear.x = float(np.clip(raw_v, 0.0, self.max_v))
-    #         cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
-    
-    #     self.get_logger().info(
-    #         f"dist={goal_dist_m:.2f}m front={front_min_m:.2f}m "
-    #         f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})",
-    #         throttle_duration_sec=1.0,
-    #     )
-        
-    #     stamp_sec = now.nanoseconds * 1e-9
-    #     self._csv_writer.writerow([
-    #         f"{stamp_sec:.6f}",
-    #         f"{dt:.6f}",
-    #         f"{goal_dist_m:.4f}",
-    #         f"{front_min_m:.4f}",
-    #         f"{curr_v:.4f}",
-    #         f"{curr_w:.4f}",
-    #         f"{raw_v:.4f}",
-    #         f"{raw_w:.4f}",
-    #         f"{cmd.twist.linear.x:.4f}",
-    #         f"{cmd.twist.angular.z:.4f}",
-    #     ])
-
-    #     self.cmd_pub.publish(cmd)
-
     @torch.no_grad()
     def _control_loop(self) -> None:
         now = self.get_clock().now()
@@ -472,8 +304,8 @@ class LNNController(Node):
             if val is None
         ]
         if missing:
-            self.get_logger().info(
-                f"Waiting for inputs: {', '.join(missing)}",
+            self._log_goal_event(
+                text = f"Waiting for inputs: {', '.join(missing)}",
                 throttle_duration_sec=2.0,
             )
             return
@@ -482,7 +314,10 @@ class LNNController(Node):
         scan_age = (now - self.last_scan_time).nanoseconds * 1e-9
         odom_age = (now - self.last_odom_time).nanoseconds * 1e-9
         if scan_age > self.sensor_timeout or odom_age > self.sensor_timeout:
-            self.get_logger().warn("Sensor timeout; stopping and resetting CfC state.")
+            self._log_goal_event(
+                text = f"Sensor timeout; stopping and resetting CfC state.",
+                level = "WARN",
+            )
             self.hx = None
             self._publish_stop()
             return
@@ -493,21 +328,17 @@ class LNNController(Node):
         gx, gy, _ = self.goal_xy
         raw_goal_dist_m = math.hypot(gx - rx, gy - ry)
         self.goal_dist_hist.append(raw_goal_dist_m)
-        # goal_dist_m = math.hypot(gx - rx, gy - ry)
         goal_dist_m = sum(self.goal_dist_hist) / len(self.goal_dist_hist)
         stop_eps = 1e-3
         
-        self.get_logger().info(
-            f"goal_reached: {self.goal_reached}, {goal_dist_m}, {goal_tolerance + stop_eps}"
+        self._log_goal_event(
+            text = f"goal_reached: {self.goal_reached}, {goal_dist_m}, {goal_tolerance + stop_eps}",
         )
         
         if self.goal_reached or goal_dist_m <= (goal_tolerance + stop_eps):
             if not self.goal_reached:
-                # self.get_logger().info(
-                #     f"Goal reached (dist={goal_dist_m:.3f} m <= {goal_tolerance:.3f} m); stopping."
-                # )
-                self.get_logger().info(
-                    f"Goal reached (smooth={goal_dist_m:.4f} m, raw={raw_goal_dist_m:.4f} m <= {goal_tolerance:.3f} m); stopping."
+                self._log_goal_event(
+                    text = f"Goal reached (smooth={goal_dist_m:.4f} m, raw={raw_goal_dist_m:.4f} m <= {goal_tolerance:.3f} m); stopping.",
                 )
                 self.goal_reached = True
                 self.has_explicit_goal_pose = False 
@@ -532,7 +363,10 @@ class LNNController(Node):
 
         feat = self._build_32d_features(dt, curr_v, curr_w, norm_sectors)
         if feat is None or feat.shape[0] != self.in_features or not np.isfinite(feat).all():
-            self.get_logger().warn("Invalid feature vector; skipping step.")
+            self._log_goal_event(
+                text = f"Invalid feature vector; skipping step.",
+                level = "WARN",
+            )
             return
 
         # 5. CfC 模型推論
@@ -569,22 +403,15 @@ class LNNController(Node):
                 if v_cmd < min_approach_v:
                     mode = "NEAR_GOAL"
                     v_cmd = min_approach_v
-                # v_cmd = max(v_cmd, min_approach_v)
             cmd.twist.linear.x = v_cmd
             cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
-
-        self.get_logger().info(
-            f"[{mode}] dist={goal_dist_m:.2f}m (raw={raw_goal_dist_m:.2f}m) front={front_min_m:.2f}m "
-            f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})",
+        
+        self._log_goal_event(
+            text = f"[{mode}] dist={goal_dist_m:.2f}m (raw={raw_goal_dist_m:.2f}m) front={front_min_m:.2f}m "
+                f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})",
             throttle_duration_sec=1.0,
         )
-        
-        # self.get_logger().info(
-        #     f"dist={goal_dist_m:.2f}m front={front_min_m:.2f}m "
-        #     f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})",
-        #     throttle_duration_sec=1.0,
-        # )
-        
+                    
         stamp_sec = now.nanoseconds * 1e-9
         feat_values = [f"{float(v):.6f}" for v in feat]
         self._csv_writer.writerow([
@@ -614,13 +441,7 @@ class LNNController(Node):
 def main(args=None):
     rclpy.init(args=args)
     
-    # record_dir = ensure_package_record_dir("record_data")
-    # next_idx, next_save_path = build_next_episode_path(record_dir)
-    
     node = LNNController()
-    
-    # inspect_ep001_format(record_dir, logger=node.get_logger())
-    # node.get_logger().info(f"Next episode index: {next_idx} -> saving to {next_save_path}")
     
     try:
         rclpy.spin(node)
