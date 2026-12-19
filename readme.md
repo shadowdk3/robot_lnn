@@ -222,3 +222,26 @@ src/robot_lnn/record_data/ep_001.npz
 src/robot_lnn/record_data/ep_002.npz
 ```
 
+## 8. Train the model
+
+The current training configuration expects 32 input features:
+
+```bash
+cd ~/turlebot3_ws
+python src/robot_lnn/scripts/train.py
+```
+
+The training script:
+
+- reads `record_data/lnn_data_smooth` or the folder configured by
+  `TrainConfig.record_dir`;
+- separates complete episodes into training and validation sets;
+- creates 20-step sequence windows;
+- saves the best checkpoint in `runs/`;
+
+After training, copy the new checkpoint to the package's `models` folder:
+
+```bash
+cp src/robot_lnn/runs/cfc_autoncp_best.pt \
+   src/robot_lnn/models/cfc_goal_best.pt
+```

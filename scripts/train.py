@@ -234,8 +234,8 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train_subdir = cfg.record_dir / "train" / "straight"
-    val_subdir = cfg.record_dir / "val" / "straight"
+    train_subdir = cfg.record_dir / "train" 
+    val_subdir = cfg.record_dir / "val"
     
     if train_subdir.is_dir() and val_subdir.is_dir():           # Use explicit train/val split if both directories exist
         train_paths = _collect_npz_episodes(train_subdir)
