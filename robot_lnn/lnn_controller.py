@@ -155,9 +155,6 @@ class LNNController(Node):
         self,
         new_goal: tuple[float, float, float],
         source: str,
-    #     *,
-    #     is_explicit_goal: bool = False,
-    #     reset_if_unchanged: bool = False,
     ) -> None:
         gx, gy, gyaw = new_goal
         
