@@ -35,6 +35,10 @@ class LNNController(Node):
             PKG_DIR / "models" / "logs"
         )
         
+        self._event_log_path = default_log / f"goal_events_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        self._event_log_file = open(self._event_log_path, mode="a", encoding="utf-8")
+        self.get_logger().info(f"Logging goal events to: {self._event_log_path}")
+        
         default_log.mkdir(parents=True, exist_ok=True)
         csv_path = default_log / f"control_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
 
@@ -123,22 +127,15 @@ class LNNController(Node):
         self.timer = self.create_timer(1.0 / self.control_hz, self._control_loop)
         self.get_logger().info(f"Loaded {ckpt_path.name} on {self.device} @ {self.control_hz} Hz")
         
+    def _log_goal_event(self, text: str) -> None:
+        self.get_logger().info(text)
+        stamp = self.get_clock().now().nanoseconds * 1e-9
+        self._event_log_file.write(f"[{stamp:.6f}] {text}\n")
+        self._event_log_file.flush()
+    
     def scan_cb(self, msg: LaserScan):
         self.latest_scan = msg
         self.last_scan_time = self.get_clock().now()
-        
-        # # convert lidar data to float32 
-        # ranges = np.array(msg.ranges, dtype=np.float32) 
-        # # replace NaN, inf, or out-of-min-range readings with max_range
-        # invalid = ~np.isfinite(ranges) | (ranges <= msg.range_min)
-        # # convert all invalid data to MAX range of the lidar
-        # ranges[invalid] = self.max_range
-        # # clamp and normalize distances to [0.0, 1.0]
-        # ranges = np.clip(ranges, 0.0, self.max_range) / self.max_range
-
-        # # Split scan into num_sectors angular bins and take the minimum distance per sector
-        # chunks = np.array_split(ranges, self.num_sectors)
-        # self.latest_sectors = np.array([c.min() for c in chunks], dtype=np.float32)
         
     def odom_cb(self, msg: Odometry):
         # self.curr_v = float(msg.twist.twist.linear.x)
@@ -146,9 +143,6 @@ class LNNController(Node):
         self.latest_odom = msg
         self.last_odom_time = self.get_clock().now()
         
-    # def nav_cb(self, msg:TwistStamped):
-    #     pass
-    
     def amcl_cb(self, msg: PoseWithCovarianceStamped) -> None:
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
@@ -157,35 +151,102 @@ class LNNController(Node):
         if math.isfinite(rx) and math.isfinite(ry) and math.isfinite(ryaw):
             self.robot_pose = (rx, ry, ryaw)
 
+    def _set_goal(
+        self,
+        new_goal: tuple[float, float, float],
+        source: str,
+    #     *,
+    #     is_explicit_goal: bool = False,
+    #     reset_if_unchanged: bool = False,
+    ) -> None:
+        gx, gy, gyaw = new_goal
+        
+        if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
+            if self.goal_xy is None or (
+                math.hypot(new_goal[0] - self.goal_xy[0], new_goal[1] - self.goal_xy[1])
+                > 0.05
+            ):
+                self.hx = None
+        self.goal_xy = new_goal
+        self.goal_reached = False
+        self.goal_dist_hist.clear()
+        
+        self.get_logger().info(f"[New goal set][{source}]: {self.goal_xy}")
+        
+    #     gx, gy, gyaw = new_goal
+    #     goal_changed = (
+    #         self.goal_xy is None
+    #         or math.hypot(gx - self.goal_xy[0], gy - self.goal_xy[1]) > 0.05
+    #         or abs(math.atan2(math.sin(gyaw - self.goal_xy[2]), math.cos(gyaw - self.goal_xy[2]))) > 0.15
+    #     )
+
+    #     if goal_changed:
+    #         self.hx = None
+    #         self.last_tick_time = None
+    #         self.goal_dist_hist.clear()
+    #         self.goal_reached = False
+    #         self.goal_xy = new_goal
+    #         if is_explicit_goal:
+    #             self.has_explicit_goal_pose = True
+    #         self.get_logger().info(f"[New goal set][{source}]: {self.goal_xy}")
+    #     elif reset_if_unchanged:
+    #         # 僅在明確重送同一目標時才清狀態（例如手動重送 /goal_pose）
+    #         self.goal_dist_hist.clear()
+    #         self.goal_reached = False
+    #         self.goal_xy = new_goal
+    #         if is_explicit_goal:
+    #             self.has_explicit_goal_pose = True
+    #         self.get_logger().info(f"[Goal re-sent][{source}]: {self.goal_xy}")
+    #     else:
+    #         # Nav2 路徑微調但終點沒變：更新 yaw/座標即可，保留 goal_reached 與 hx
+    #         self.goal_xy = new_goal
+            
     def plan_cb(self, msg: NavPath) -> None:
         if len(msg.poses) < 2:
             return
         self.latest_plan = msg
+        
         if self.fallback_goal_from_plan and not self.has_explicit_goal_pose:
             last_pose = msg.poses[-1].pose
             gx = float(last_pose.position.x)
             gy = float(last_pose.position.y)
             q = last_pose.orientation
             gyaw = utils.yaw_from_quat(q.x, q.y, q.z, q.w)
-            if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
-                self.goal_xy = (gx, gy, gyaw)
+           
+            self._set_goal(
+                new_goal = (gx, gy, gyaw), 
+                source = "plan_cb",
+                )
+            # if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
+            #     self.goal_xy = (gx, gy, gyaw)
+            #     self.goal_reached = False
+            #     self.goal_dist_hist.clear()
+            #     self.get_logger().info(f"[New goal set][plan_cb]: {self.goal_xy}")
+
                 
     def goal_cb(self, msg: PoseStamped) -> None:
         p = msg.pose.position
         q = msg.pose.orientation
         gx, gy = float(p.x), float(p.y)
         gyaw = utils.yaw_from_quat(q.x, q.y, q.z, q.w)
-        if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
-            new_goal = (gx, gy, gyaw)
-            if self.goal_xy is None or (
-                math.hypot(new_goal[0] - self.goal_xy[0], new_goal[1] - self.goal_xy[1])
-                > 0.05
-            ):
-                self.hx = None
-            self.goal_xy = new_goal
-            self.has_explicit_goal_pose = True
-            self.goal_reached = False
-            self.goal_dist_hist.clear()
+        self._set_goal(
+            new_goal = (gx, gy, gyaw), 
+            source = "goal_cb",
+            )
+        self.has_explicit_goal_pose = True
+        
+        # if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
+        #     new_goal = (gx, gy, gyaw)
+        #     if self.goal_xy is None or (
+        #         math.hypot(new_goal[0] - self.goal_xy[0], new_goal[1] - self.goal_xy[1])
+        #         > 0.05
+        #     ):
+        #         self.hx = None
+        #     self.goal_xy = new_goal
+        #     self.has_explicit_goal_pose = True
+        #     self.goal_reached = False
+        #     self.goal_dist_hist.clear()
+        #     self.get_logger().info(f"[New goal set][goal_cb]: {self.goal_xy}")
             
     def _publish_stop(self) -> None:
         msg = TwistStamped()
@@ -439,6 +500,10 @@ class LNNController(Node):
         goal_dist_m = sum(self.goal_dist_hist) / len(self.goal_dist_hist)
         stop_eps = 1e-3
         
+        self.get_logger().info(
+            f"goal_reached: {self.goal_reached}, {goal_dist_m}, {goal_tolerance + stop_eps}"
+        )
+        
         if self.goal_reached or goal_dist_m <= (goal_tolerance + stop_eps):
             if not self.goal_reached:
                 # self.get_logger().info(
@@ -448,10 +513,11 @@ class LNNController(Node):
                     f"Goal reached (smooth={goal_dist_m:.4f} m, raw={raw_goal_dist_m:.4f} m <= {goal_tolerance:.3f} m); stopping."
                 )
                 self.goal_reached = True
+                self.has_explicit_goal_pose = False 
                 self.hx = None
             self._publish_stop()
             return
-
+        
         # 4. 計算 dt 與組裝 32 維特徵
         dt = (
             1.0 / self.control_hz
