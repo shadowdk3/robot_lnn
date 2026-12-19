@@ -198,14 +198,24 @@ as an isolated case.
 
 ## 7. Record training data
 
-Start Nav2 and the simulation, then run:
+Start the TurtleBot3 Gazebo simulation and Nav2 with the collection launch file:
+
+```bash
+ros2 launch robot_lnn sim_nav2.launch.py
+```
+
+This launch file starts the TurtleBot3 world and the Nav2 stack. It also uses
+the normal TurtleBot3 controller output so that the collector can record the
+Nav2 command as the training target.
+
+In another terminal, source the workspace and run the collector:
 
 ```bash
 ros2 run robot_lnn data_collector
 ```
 
-Send Nav2 goals and let the robot navigate. Stop the collector with Ctrl+C.
-The node saves episodes as:
+Send Nav2 goals and let the robot navigate. Stop the collector with Ctrl+C,
+then the node saves the episode as:
 
 ```text
 src/robot_lnn/record_data/ep_001.npz

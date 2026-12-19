@@ -4,6 +4,8 @@ from ncps.torch import CfC
 from ncps.wirings import AutoNCP
 import torch
 from pathlib import Path
+from dataclasses import asdict, is_dataclass
+from typing import Any, Protocol
 
 class CfCModelConfig(Protocol):
     in_features: int            # Number of input values per time step, default 21
@@ -42,15 +44,16 @@ class ObstacleCfCModel(nn.Module):
         Create the CfC Module
         
         e.g:
-            in_features = 32                    # The model receives 21 values per time step
+            in_features = 32                    # The model receives 32 values per time step
             units = wiring                      # Uses the previously created sparse wiring
             batch_first=True                    # Tells PyTorch that the batch dimension comes first
                                                 # [batch_size, sequence_length, input_features]
-                                                # [64, 20, 21]
+                                                # [32, 20, 32]
             return_sequences=True               # Returns an output at every time step, not only the final time step.
-                                                # Input:  [64, 20, 21]
-                                                # Output: [64, 20, 4]
-                                                # The 4 comes from cfc_output_units.
+                                                # Input:  [batch_size, seq_len, in_features]      
+                                                # e.g. [32, 20, 32]
+                                                # Output: [batch_size, seq_len, cfc_output_units]
+                                                # e.g. [32, 20, 4]
         """                                    
         self.cfc = CfC(
             input_size=cfg.in_features,
@@ -80,10 +83,14 @@ class ObstacleCfCModel(nn.Module):
         
         With an old state, the network continues from the previous memory:
             hx = previous_state
-        Output shapes:
-            x:       [64, 20, 21]
-            seq_out: [64, 20, 4]
-            next_hx: depends on CfC implementation
+            
+        Args:
+            x:  Input sequence tensor of shape [B, T, in_features].
+            hx: Optional prior hidden state for stateful/streaming inference.
+
+        Returns:
+            cmd_seq: Predicted commands of shape [B, T, out_features].
+            next_hx: Updated CfC hidden state (tensor or tuple depending on ncps version).
         """
         seq_out, next_hx = self.cfc(x, hx)
         
@@ -96,10 +103,19 @@ class ObstacleCfCModel(nn.Module):
         # next_hx = updated liquid-network state
         return cmd_seq, next_hx
     
+def _config_from_ckpt(raw_cfg: Any) -> CfCModelConfig:
+    """Support checkpoints saved with either a TrainConfig instance or a plain dict."""
+    if isinstance(raw_cfg, dict):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(**raw_cfg)  # type: ignore[return-value]
+    return raw_cfg
+
 def load_model(ckpt_path: Path, device: torch.device) -> tuple[ObstacleCfCModel, object]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    cfg = ckpt["config"]
+    raw_cfg = ckpt["config"]
+    cfg = _config_from_ckpt(raw_cfg)
     model = ObstacleCfCModel(cfg).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
-    return model, cfg
+    return model, asdict(cfg) if is_dataclass(cfg) else cfg
