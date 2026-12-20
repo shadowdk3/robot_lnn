@@ -72,6 +72,9 @@ class LNNController(Node):
         )
                 
         self.declare_parameter("goal_tolerance", 0.25)              # Declares goal-stop radius (m) so it can be overridden via --ros-args.
+        self.declare_parameter("yaw_tolerance", 0.25)               # Declares allowed final heading error (rad) before stopping.
+        self.declare_parameter("yaw_kp", 1.2)                       # Proportional gain for in-place yaw alignment.
+        self.declare_parameter("min_turn_w", 0.15)                  # Minimum angular speed (rad/s) to overcome static friction.
         self.declare_parameter("ckpt_path", default_ckpt)           # Declares checkpoint path parameter.
         self.declare_parameter("control_hz", 20.0)                  # Declares control loop frequency (Hz).
         self.declare_parameter("max_v", 0.8)                        # TurtleBot3 Burger safe cap (adjust to 0.26 for Waffle)  # Declares linear speed clamp.
@@ -97,9 +100,14 @@ class LNNController(Node):
         self.num_sectors = int(self.get_parameter("num_sectors").value)                             # Reads sector count.
         self.goal_max_dist = float(self.get_parameter("goal_max_dist").value)                       # Reads goal normalization scale.
         self.lookahead_max_dist = float(self.get_parameter("lookahead_max_dist").value)             # Reads lookahead normalization scale.
+        self.yaw_tolerance = float(self.get_parameter("yaw_tolerance").value)                       # Reads yaw tolerance parameter.
+        self.yaw_kp = float(self.get_parameter("yaw_kp").value)                                     # Reads yaw proportional gain parameter.
+        self.min_turn_w = float(self.get_parameter("min_turn_w").value)                             # Reads minimum turning speed parameter.
         self.goal_tolerance = float(self.get_parameter("goal_tolerance").value)                     # Reads goal tolerance.
         self.goal_reached = False                                                                   # Latch preventing re-driving after reaching a goal until a new goal arrives.
+        self.aligning_yaw = False                                                                   # Latch indicating distance is met and robot is pivoting in place.
         self.goal_dist_hist: deque[float] = deque(maxlen=5)                                         # ~0.25 s window at 20 Hz; smooths goal distance against AMCL jitter.
+        self.low_v_steps: int = 0                                                                   # Counts consecutive ticks where raw_v <= 0.02 (model stalls or refuses forward motion).
         
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model, self.ckpt_cfg = load_model(ckpt_path, self.device)
@@ -195,23 +203,28 @@ class LNNController(Node):
         """Centralizes goal updates, state resets, and event logging."""
         gx, gy, gyaw = new_goal
         
+        is_new_goal = (
+            self.goal_xy is None
+            or math.hypot(gx - self.goal_xy[0], gy - self.goal_xy[1]) > 0.10
+        )   # True only on the first goal or when XY shifts by more than 0.10 m.
+        
         # Checks numeric validity before resetting recurrent state.
         if math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gyaw):
             # Resets CfC hidden state on first goal or >5 cm spatial shift.
             # TODO: allow rotate at the same point in the future
-            if self.goal_xy is None or (
-                math.hypot(new_goal[0] - self.goal_xy[0], new_goal[1] - self.goal_xy[1])
-                > 0.05
-            ):
+            if is_new_goal:
                 # Clears recurrent memory so old trajectory dynamics do not bias the new leg.
                 self.hx = None
+                self.goal_reached = False
+                self.aligning_yaw = False
+                self.goal_dist_hist.clear()     # Clears old distance samples so smoothing starts fresh.
+                self.low_v_steps = 0
         self.goal_xy = new_goal
-        self.goal_reached = False
-        self.goal_dist_hist.clear()     # Clears old distance samples so smoothing starts fresh.
         
-        self._log_goal_event(
-            text = f"[New goal set][{source}]: {self.goal_xy}"
-        )
+        if is_new_goal:
+            self._log_goal_event(
+                text = f"[New goal set][{source}]: {self.goal_xy}"
+            )  # Logs only real goal changes instead of repeated /plan refreshes.
             
     def plan_cb(self, msg: NavPath) -> None:
         """Handles Nav2 path updates on /plan."""
@@ -227,10 +240,14 @@ class LNNController(Node):
             q = last_pose.orientation
             gyaw = utils.yaw_from_quat(q.x, q.y, q.z, q.w)
            
-            self._set_goal(
-                new_goal = (gx, gy, gyaw), 
-                source = "plan_cb",
-            )
+            if (
+                self.goal_xy is None
+                or math.hypot(gx - self.goal_xy[0], gy - self.goal_xy[1]) > 0.10
+            ):
+                self._set_goal(new_goal=(gx, gy, gyaw), source="plan_cb")
+            else:
+                # Same goal: refresh only the latest yaw and plan without wiping goal_dist_hist, hx, or aligning_yaw.
+                self.goal_xy = (gx, gy, gyaw)
 
                 
     def goal_cb(self, msg: PoseStamped) -> None:
@@ -363,29 +380,53 @@ class LNNController(Node):
             return
 
         # 3. Stop when the goal is reached.
-        goal_tolerance = float(getattr(self, "goal_tolerance", 0.25))       # Reads active goal tolerance.
-        rx, ry, _ = self.robot_pose                                         # Current robot (x, y).
-        gx, gy, _ = self.goal_xy                                            # Target (x, y).
+        goal_tolerance = float(getattr(self, "goal_tolerance", 0.25))          # Reads active goal tolerance.
+        yaw_tolerance = float(getattr(self, "yaw_tolerance", 0.25))            # Active yaw tolerance (rad).
+        yaw_kp = float(getattr(self, "yaw_kp", 1.2))                           # Proportional gain for yaw alignment.
+        min_turn_w = float(getattr(self, "min_turn_w", 0.15))                  # Minimum angular speed to overcome friction.
+        
+        rx, ry, ryaw = self.robot_pose                                         # Current robot (x, y).
+        gx, gy, gyaw = self.goal_xy                                            # Target (x, y).
+       
         raw_goal_dist_m = math.hypot(gx - rx, gy - ry)                      # Euclidean distance to goal.
         self.goal_dist_hist.append(raw_goal_dist_m)                         # Pushes sample into sliding window.
         goal_dist_m = sum(self.goal_dist_hist) / len(self.goal_dist_hist)   # Smoothed distance to prevent boundary flicker.
         stop_eps = 1e-3                                                     # Small floating-point margin for tolerance comparison.
         
-        self._log_goal_event(
-            text = f"goal_reached: {self.goal_reached}, {goal_dist_m}, {goal_tolerance + stop_eps}",
-        )
-        
-        # Latches arrival and holds zero velocity.
-        if self.goal_reached or goal_dist_m <= (goal_tolerance + stop_eps):
-            if not self.goal_reached:
-                self._log_goal_event(
-                    text = f"Goal reached (smooth={goal_dist_m:.4f} m, raw={raw_goal_dist_m:.4f} m <= {goal_tolerance:.3f} m); stopping.",
-                )
-                self.goal_reached = True                # Latches completion.
-                self.has_explicit_goal_pose = False     # Releases explicit lock so fallback /plan can be used on later goals.
-                self.hx = None                          # Clears recurrent state after completing leg.
-            self._publish_stop()                        # Keeps robot stationary
+        if self.goal_reached:
+            self._publish_stop()
             return
+                
+        yaw_err = math.atan2(math.sin(gyaw - ryaw), math.cos(gyaw - ryaw))  # Wrapped shortest heading error in [-pi, pi].
+        dist_ok = goal_dist_m <= (goal_tolerance + stop_eps)                # True when smoothed distance is within tolerance.
+        yaw_ok = abs(yaw_err) <= yaw_tolerance                              # True when heading error is within tolerance.
+        
+        if dist_ok and yaw_ok:
+            self.goal_reached = True                                        # Latches completion.
+            self.aligning_yaw = False                                       # Clears yaw-alignment latch.
+            self.has_explicit_goal_pose = False                             # Releases explicit lock for /plan fallback.
+            self.hx = None                                                  # Clears recurrent state after leg.
+            self._log_goal_event(
+                text=(
+                    f"Goal reached (smooth={goal_dist_m:.4f} m, raw={raw_goal_dist_m:.4f} m, "
+                    f"yaw_err={math.degrees(yaw_err):+.1f} deg); stopping."
+                )
+            )
+            self._publish_stop()
+            return
+
+        if dist_ok:
+            self.aligning_yaw = True                                        # Distance matched; turn in place in Section 6.
+
+        self._log_goal_event(
+            text=(
+                f"aligning_yaw={getattr(self, 'aligning_yaw', False)}, "
+                f"dist={goal_dist_m:.3f}/{goal_tolerance + stop_eps:.3f}, "
+                f"yaw_err={math.degrees(yaw_err):+.1f} deg"
+            ),
+            throttle_duration_sec=1.0,
+            throttle_key="goal_state",
+        )
         
         # 4. Compute dt and build the 32-D feature vector.\
         # Computes elapsed time since previous control tick.
@@ -420,6 +461,11 @@ class LNNController(Node):
         raw_w = float(pred[0, -1, 1].item())
 
         # 6. Apply near-obstacle slowdown and emergency-stop safety envelope.
+        if raw_v <= 0.02:
+            self.low_v_steps += 1       # Increments stall streak when CfC outputs near-zero/negative forward speed.
+        else:
+            self.low_v_steps = 0        # Resets streak once forward motion recovers.
+        
         stop_dist = max(float(getattr(self, "stop_dist", 0.22)), 0.22)
         slowdown_dist = max(float(getattr(self, "slowdown_dist", 0.45)), stop_dist + 0.15)
         near_goal_band = max(goal_tolerance + 0.20, 0.45)
@@ -431,12 +477,30 @@ class LNNController(Node):
         cmd.header.frame_id = self.cmd_frame_id
         mode = "MODEL"
         
+        large_yaw_stuck = (
+            goal_dist_m > (goal_tolerance + stop_eps)
+            and (
+                abs(yaw_err) > math.radians(110.0)
+                or self.low_v_steps >= int(self.control_hz * 1.5)  
+                # Triggered after ~1.5 s of near-zero model forward velocity.
+            )
+        )
+                    
         if front_min_m < stop_dist:
             # Emergency front-obstacle override: stop advancing and pivot.
             mode = "STOP_TURN"
             cmd.twist.linear.x = 0.0
             turn_w = raw_w if abs(raw_w) > 0.35 else 0.60
             cmd.twist.angular.z = float(np.clip(turn_w, -self.max_w, self.max_w))
+            
+        elif getattr(self, "aligning_yaw", False) or large_yaw_stuck:
+            mode = "TURN_ASSIST" if large_yaw_stuck and not self.aligning_yaw else "ALIGN_YAW"
+            w_cmd = yaw_kp * yaw_err
+            if abs(w_cmd) < min_turn_w:
+                w_cmd = math.copysign(min_turn_w, w_cmd)    # Applies floor angular speed to overcome friction/deadband.
+            cmd.twist.linear.x = 0.0
+            cmd.twist.angular.z = float(np.clip(w_cmd, -self.max_w, self.max_w))
+            
         elif front_min_m < slowdown_dist:
             # Proportional slowdown zone ahead of an obstacle.
             mode = "SLOW"
@@ -455,8 +519,11 @@ class LNNController(Node):
             cmd.twist.angular.z = float(np.clip(raw_w, -self.max_w, self.max_w))
         
         self._log_goal_event(
-            text = f"[{mode}] dist={goal_dist_m:.2f}m (raw={raw_goal_dist_m:.2f}m) front={front_min_m:.2f}m "
-                f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})",
+            text=(
+                f"[{mode}] dist={goal_dist_m:.2f}m (raw={raw_goal_dist_m:.2f}m) "
+                f"yaw_err={math.degrees(yaw_err):+.1f}deg front={front_min_m:.2f}m "
+                f"raw=({raw_v:+.2f},{raw_w:+.2f}) -> cmd=({cmd.twist.linear.x:+.2f},{cmd.twist.angular.z:+.2f})"
+            ),
             throttle_duration_sec=1.0,
         )
                     
@@ -479,11 +546,20 @@ class LNNController(Node):
         self.cmd_pub.publish(cmd)
         
     def destroy_node(self) -> None:
+        # close csv
         if getattr(self, "_csv_file", None) is not None and not self._csv_file.closed:
             try:
                 self._csv_file.flush()
             finally:
                 self._csv_file.close()
+        
+        # close log file
+        if getattr(self, "_event_log_file", None) is not None and not self._event_log_file.closed:
+            try:
+                self._event_log_file.flush()
+            finally:
+                self._event_log_file.close()
+        
         super().destroy_node()
         
 def main(args=None):

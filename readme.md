@@ -2,6 +2,12 @@
 
 robot_lnn is a ROS 2 package for recording Nav2 navigation data in the TurtleBot3 simulation environment, training a liquid neural network (LNN), and deploying the trained model to predict TurtleBot3 velocity commands.
 
+## Demo
+
+Watch a simple lnn model simulation
+
+![lnn_model_simple_demo](./reference/lnn_model_simple_demo.mp4)
+
 The package:
 
 - records `/scan`, `/odom`, `/amcl_pose`, `/goal_pose`, `/plan`, and
