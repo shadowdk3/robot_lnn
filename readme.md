@@ -2,6 +2,12 @@
 
 robot_lnn is a ROS 2 package for recording Nav2 navigation data in the TurtleBot3 simulation environment, training a liquid neural network (LNN), and deploying the trained model to predict TurtleBot3 velocity commands.
 
+## Demo
+
+Watch a simple lnn model simulation
+
+![lnn_model_simple_demo](./reference/lnn_model_simple_demo.mp4)
+
 The package:
 
 - records `/scan`, `/odom`, `/amcl_pose`, `/goal_pose`, `/plan`, and
@@ -222,3 +228,70 @@ src/robot_lnn/record_data/ep_001.npz
 src/robot_lnn/record_data/ep_002.npz
 ```
 
+## 8. Train the model
+
+The current training configuration expects 32 input features:
+
+```bash
+cd ~/turlebot3_ws
+python src/robot_lnn/scripts/train.py
+```
+
+The training script:
+
+- reads `record_data/lnn_data_smooth` or the folder configured by
+  `TrainConfig.record_dir`;
+- separates complete episodes into training and validation sets;
+- creates 20-step sequence windows;
+- saves the best checkpoint in `runs/`;
+
+After training, copy the new checkpoint to the package's `models` folder:
+
+```bash
+cp src/robot_lnn/runs/cfc_autoncp_best.pt \
+   src/robot_lnn/models/cfc_goal_best.pt
+```
+
+## 9. Controller parameters
+
+| Parameter | Default | Meaning |
+|---|---:|---|
+| `goal_tolerance` | `0.25` | Smoothed distance threshold (`m`) at which the controller latches `goal_reached` and stops |
+| `ckpt_path` | `<share>/models/cfc_autoncp_best.pt` | Path to the CfC checkpoint loaded at startup |
+| `control_hz` | `20.0` | Control loop and model inference frequency (`Hz`) |
+| `max_v` | `0.8` | Maximum linear velocity cap (`m/s`; adjust for Waffle) |
+| `max_w` | `1.0` | Maximum angular velocity cap (`rad/s`) |
+| `lidar_max_range` | `5.0` | LiDAR range clamp and 18-sector normalization scale (`m`) |
+| `stop_dist` | `0.22` | Minimum front-obstacle distance before `STOP_TURN` override (floored at `0.22 m` in envelope) |
+| `sensor_timeout` | `0.5` | Maximum allowed age (`s`) for `/scan` and `/odom` before stopping and resetting `hx` |
+| `cmd_frame_id` | `base_link` | Frame ID published in `TwistStamped` commands on `/cmd_vel` |
+| `fallback_goal_from_plan` | `true` | Use `/plan` final pose as `goal_xy` when `has_explicit_goal_pose` is `false` |
+| `num_sectors` | `18` | Number of angular sectors used when splitting `/scan` ranges |
+| `goal_max_dist` | `5.0` | Normalization scale passed to `utils.compute_goal_xy_raw_norm` (`m`) |
+| `lookahead_max_dist` | `1.0` | Lookahead coordinate normalization range (`m`) |
+
+> Note: `slowdown_dist` is computed inside `_control_loop` via `max(getattr(self, "slowdown_dist", 0.45), stop_dist + 0.15)` rather than declared as a ROS parameter. In `NEAR_GOAL`, linear velocity is floored at `0.07 m/s` inside `[goal_tolerance, max(goal_tolerance + 0.20, 0.45)]` when `front_min_m > stop_dist + 0.12`.
+
+These are starting values, not safety guarantees. Test in simulation before using a physical robot.
+
+Topics
+
+* **Subscriptions**
+  * `/scan` (`sensor_msgs/msg/LaserScan`)
+  * `/odom` (`nav_msgs/msg/Odometry`)
+  * `/goal_pose` (`geometry_msgs/msg/PoseStamped`) — sets `has_explicit_goal_pose = True` and resets `goal_reached` / `goal_dist_hist`
+  * `/amcl_pose` (`geometry_msgs/msg/PoseWithCovarianceStamped`)
+  * `/plan` (`nav_msgs/msg/Path`) — updates `latest_plan`; updates `goal_xy` only when `fallback_goal_from_plan` is enabled and `has_explicit_goal_pose` is `false`
+* **Publications**
+  * `/cmd_vel` (`geometry_msgs/msg/TwistStamped`)
+
+Run the collector
+
+```bash
+ros2 run robot_lnn lnn_controller --ros-args \
+  -p use_sim_time:=true \
+  -p max_v:=0.6 \
+  -p max_w:=0.8 \
+  -p stop_dist:=0.45 \
+  -p goal_tolerance:=0.25
+```
