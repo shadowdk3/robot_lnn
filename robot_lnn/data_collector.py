@@ -51,6 +51,9 @@ from sensor_msgs.msg import LaserScan
 from scripts import utils
 import csv
 
+from rclpy.executors import MultiThreadedExecutor
+from .get_current_robot_pose import MapPoseQuatReader
+
 class ObstacleDataCollector(Node):
     """Collect 32-dim navigation features (X) and velocity targets (y) from Nav2."""
 
@@ -405,18 +408,34 @@ def main(args=None):
 
     record_dir = utils.get_package_folder("robot_lnn", "record_data", create=True)
     next_idx, next_save_path = build_next_episode_path(record_dir)
-
+    pose_csv_path = next_save_path.with_name(f"{next_save_path.stem}.robot_pose.csv")
+    
     node = ObstacleDataCollector(save_path=str(next_save_path))
+
+    pose_reader = MapPoseQuatReader(
+        target_frame="map",
+        base_frame="base_link",
+        csv_path=pose_csv_path,
+        sample_period=node.sample_period,
+    )
+    
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    executor.add_node(pose_reader)
 
     inspect_ep001_format(record_dir, logger=node.get_logger())
     node.get_logger().info(f"Next episode index: {next_idx} -> saving to {next_save_path}")
 
     try:
-        rclpy.spin(node)
+        # rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
         node.save()
+        pose_reader.close_csv()
+        executor.shutdown()
         node.destroy_node()
+        pose_reader.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
