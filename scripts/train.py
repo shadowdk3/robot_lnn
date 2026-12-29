@@ -12,6 +12,14 @@ while disabling it during validation keeps val_loss an honest accuracy check.
 3. Stable recurrent updates (run_epoch + grad_clip + CosineAnnealingLR): 
 Gradient clipping guards against exploding gradients in sequence models, and cosine annealing 
 lets the controller settle cleanly into lower-error minima.
+
+The training script:
+- Loads training and validation episodes.
+- Creates consecutive time-window datasets.
+- Validates model input and output dimensions.
+- Trains the CfC + AutoNCP model.
+- Saves the best model checkpoint.
+- Exports training metrics, configuration, and loss curves.
 """
 
 from dataclasses import asdict, dataclass
@@ -38,26 +46,27 @@ from datetime import datetime
 
 @dataclass
 class TrainConfig:
-    seed: int = 42
-    seq_len: int = 20
-    stride: int = 1
-    batch_size: int = 32
-    epochs: int = 25
-    lr: float = 1e-3
-    min_lr: float = 1e-5
-    weight_decay: float = 1e-4
-    grad_clip: float = 1.0
-    smooth_l1_beta: float = 0.1
-    smoothness_weight: float = 0.01  # set > 0 (e.g., 0.02) to penalize jerky step changes
-    cmd_weights: tuple[float, float] = (1.0, 1.2)  # (cmd_v, cmd_w) 權重
-    val_episodes: int = 1
-    in_features: int = 32
-    out_features: int = 2
-    cfc_units: int = 32
-    cfc_output_units: int = 4
-    cfc_sparsity: float = 0.5
-    record_dir: Path = SCRIPTS_DIR.parent / "record_data" / "lnn_data_smooth"
-    out_dir: Path = SCRIPTS_DIR.parent / "runs"
+    """Stores default training, model, and dataset configuration."""
+    seed: int = 42                                          # Controls random number generation for reproducibility.
+    seq_len: int = 20                                       # Number of consecutive timesteps in each training window.
+    stride: int = 1                                         # Number of timesteps to move when generating the next window.
+    batch_size: int = 32                                    # Number of training windows processed in one batch.
+    epochs: int = 25                                        # Total number of complete training passes.
+    lr: float = 1e-3                                        # Initial learning rate for the optimizer.
+    min_lr: float = 1e-5                                    # Minimum learning rate used by cosine annealing.
+    weight_decay: float = 1e-4                              # AdamW weight decay for regularization.
+    grad_clip: float = 1.0                                  # Maximum gradient norm to reduce exploding gradients
+    smooth_l1_beta: float = 0.1                             # Transition threshold between quadratic and linear SmoothL1 loss.
+    smoothness_weight: float = 0.01                         # set > 0 (e.g., 0.02) to penalize jerky step changes
+    cmd_weights: tuple[float, float] = (1.0, 1.2)           # Relative weights for linear and angular velocity.
+    val_episodes: int = 1                                   # Number of final episodes reserved for validation when no split exists.
+    in_features: int = 32                                   # Number of input features provided to the model.
+    out_features: int = 2                                   # Number of predicted commands: linear and angular velocity.
+    cfc_units: int = 32                                     # Number of internal CfC network units.
+    cfc_output_units: int = 4                               # Number of output neurons in the AutoNCP wiring.
+    cfc_sparsity: float = 0.5                               # Sparsity setting for the AutoNCP network.
+    record_dir: Path = SCRIPTS_DIR.parent / "record_data"   # Root directory containing recorded episodes.
+    out_dir: Path = SCRIPTS_DIR.parent / "runs"             # Directory for saving training results.
 
 
 def save_loss_curve(history: list[dict[str, float]], out_path: Path) -> None:
@@ -227,6 +236,22 @@ def main() -> None:
         out_dir=args.out_dir,
     )
 
+    # Validates the training parameters before creating datasets or the model.
+    if cfg.epochs < 1:
+        raise ValueError("epochs must be >= 1")
+
+    if cfg.batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+
+    if cfg.lr <= 0:
+        raise ValueError("lr must be > 0")
+
+    if cfg.min_lr < 0 or cfg.min_lr > cfg.lr:
+        raise ValueError("min_lr must be between 0 and lr")
+
+    if cfg.grad_clip <= 0:
+        raise ValueError("grad_clip must be > 0")
+
     np.random.seed(cfg.seed)        # Seed NumPy RNG
     torch.manual_seed(cfg.seed)     # Seed PyTorch CPU RNG
     if torch.cuda.is_available():   # Seed all CUDA GPUs if available
@@ -247,6 +272,11 @@ def main() -> None:
             )
     else:
         episode_paths = _collect_npz_episodes(cfg.record_dir)   # Collect all `.npz` files in record_dir
+        
+        # prevent val dataset empty
+        if cfg.val_episodes < 1:
+            raise ValueError("val_episodes must be >= 1")
+
         if len(episode_paths) <= cfg.val_episodes:
             raise ValueError(
                 f"Need more than {cfg.val_episodes} episodes; found {len(episode_paths)} in {cfg.record_dir}"
@@ -259,8 +289,21 @@ def main() -> None:
     print(f"Training episodes ({len(train_paths)}): {[p.name for p in train_paths]}")
     print(f"Validation episodes ({len(val_paths)}): {[p.name for p in val_paths]}")
 
-    train_ds = EpisodeWindowDataset(train_paths, seq_len=cfg.seq_len, stride=cfg.stride)
-    val_ds = EpisodeWindowDataset(val_paths, seq_len=cfg.seq_len, stride=cfg.stride)
+    train_ds = EpisodeWindowDataset(
+        train_paths, 
+        seq_len=cfg.seq_len, 
+        stride=cfg.stride,
+        in_features=cfg.in_features,
+        out_features=cfg.out_features,
+    )
+    
+    val_ds = EpisodeWindowDataset(
+        val_paths, 
+        seq_len=cfg.seq_len, 
+        stride=cfg.stride,
+        in_features=cfg.in_features,
+        out_features=cfg.out_features,
+    )
 
     first_item = train_ds[0]  # Fetch first sample to validate feature dimensionality
     sample_x = first_item[0]  # Extract input tensor `[T, F]`
@@ -276,6 +319,34 @@ def main() -> None:
     val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False)
 
     model = ObstacleCfCModel(cfg).to(device)
+    
+    # Verify model input/output dimensions before training
+    model.eval()
+
+    with torch.no_grad():
+        dummy_input = torch.zeros(
+            2, cfg.seq_len, cfg.in_features, device=device
+        )
+        dummy_output, _ = model(dummy_input)
+
+    expected_shape = (2, cfg.seq_len, cfg.out_features)
+
+    if dummy_output.shape != expected_shape:
+        raise ValueError(
+            f"Model output shape mismatch: expected {expected_shape}, "
+            f"got {tuple(dummy_output.shape)}"
+        )
+    
+    if not torch.isfinite(dummy_output).all():
+        raise ValueError(
+            "Model produced NaN or Inf values during shape test."
+        )
+    
+    # Switches the model back to training mode.
+    model.train()
+    
+    # Creates an unreduced SmoothL1 loss function.
+    # Per-element losses are required so different command dimensions can be weighted.
     criterion = nn.SmoothL1Loss(beta=cfg.smooth_l1_beta, reduction="none")
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
@@ -342,7 +413,7 @@ def main() -> None:
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
                     "val_loss": best_val_loss,
-                    "config": cfg,
+                    "config": asdict(cfg),
                 },
                 best_ckpt,
             )

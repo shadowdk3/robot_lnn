@@ -224,25 +224,55 @@ def compute_path_lookahead(
     return np.asarray(features, dtype=np.float32)
 
 def compute_goal_xy_raw_norm(
-    robot_pose: tuple[float, float, float], 
+    robot_pose: tuple[float, float, float],
     goal_xy: tuple[float, float, float],
     goal_max_dist: float = 5.0
 ) -> tuple[float, float]:
     """
-    Computes the robot-frame goal distance and heading relative to self.robot_pose and self.goal_xy,
-    normalized using self.goal_max_dist.
+    Computes the normalized distance and relative bearing from the robot
+    to the goal position.
+
+    Returns:
+        goal_dist_norm: Goal distance normalized to [0, 1].
+        goal_bearing_norm: Relative goal bearing normalized to [-1, 1].
     """
     
     rx, ry, robot_yaw = robot_pose
     gx, gy, goal_yaw = goal_xy
-    
+
+    # Calculate the position difference between the robot and the goal.
     dx = gx - rx
     dy = gy - ry
-    dist_m = math.hypot(dx, dy)
 
+    # Calculate the Euclidean distance to the goal.
+    dist_m = math.hypot(dx, dy)
+    
+    # Normalize the distance using the configured maximum distance.
     goal_dist_norm = float(np.clip(dist_m / goal_max_dist, 0.0, 1.0))
+
+    # Direction from robot to goal position, relative to robot heading.
+    goal_bearing = math.atan2(dy, dx) - robot_yaw
     
-    heading_diff = _wrap_pi(goal_yaw - robot_yaw)
-    goal_heading_norm = float(np.clip(heading_diff / math.pi, -1.0, 1.0))
-    
+    # Wrap the bearing into the range [-pi, pi].
+    goal_bearing = _wrap_pi(goal_bearing)
+
+    # Normalize the relative bearing into the range [-1, 1].
+    goal_heading_norm = float(goal_bearing / math.pi)
+
     return goal_dist_norm, goal_heading_norm
+
+def compute_goal_xy_raw_norm_test():
+    robot_pose = (0.0, 0.0, 0.0)  # Robot at origin, facing right (0 rad)
+
+    test_goals = {
+        "Front": (1.0, 0.0, 0.0),
+        "Left":  (0.0, 1.0, 0.0),
+        "Right": (0.0, -1.0, 0.0),
+        "Behind": (-1.0, 0.0, 0.0),
+    }
+
+    for name, goal in test_goals.items():
+        dist, heading = compute_goal_xy_raw_norm(
+            robot_pose, goal
+        )
+        print(f"{name:7s}: dist={dist:.2f}, heading={heading:+.3f}")
