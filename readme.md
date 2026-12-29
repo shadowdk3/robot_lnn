@@ -11,11 +11,12 @@ Watch a simple lnn model simulation
 The package:
 
 - records `/scan`, `/odom`, `/amcl_pose`, `/goal_pose`, `/plan`, and
-  `/cmd_vel`;
-- converts those messages into a fixed 32-value model input;
-- trains a Closed-form Continuous-time (CfC) liquid neural network;
-- runs the trained model as `lnn_controller`;
-- publishes `TwistStamped` commands on `/cmd_vel`.
+  `/cmd_vel` (with optional CSV export)
+- converts those messages into a fixed 32-value model input
+- validates episode integrity and split leakage before training
+- trains a Closed-form Continuous-time (CfC) liquid neural network with AutoNCP wiring
+- evaluates sliding-window predictions (MAE/RMSE and per-sample CSV exports)
+- runs the trained model as `lnn_controller` publishes `TwistStamped` commands on `/cmd_vel`
 
 The model learns to imitate the Nav2 command recorded in each situation. It
 does not calculate a Nav2 path or use a fixed obstacle-avoidance rule.
@@ -157,6 +158,29 @@ heading = path direction relative to robot yaw
 
 This is more useful than giving the whole Nav2 costmap to the network.
 
+### Optional CSV export
+
+CSV output is disabled by default (save_csv:=false).
+
+```
+ros2 run robot_lnn data_collector --ros-args -p save_csv:=true
+```
+
+ep_XXX.csv containing:
+
+- stamp_sec, 
+- dt
+- pose_x
+- pose_y
+- pose_yaw
+- goal_dist_m
+- front_min_m
+- curr_v
+- curr_w
+- cmd_v
+- cmd_w
+- f0..f31 
+
 ## 5. Simple LNN training picture
 
 ```text
@@ -254,15 +278,27 @@ cp src/robot_lnn/runs/cfc_autoncp_best.pt \
 
 ## 9. Controller parameters
 
+### Control & safety behavior
+
+- **Stateful obstacle avoidance (`AVOID_TURN`)**: Latches turn direction from left/right LiDAR clearance when `front_min_m < stop_dist`, transitions to `AVOID` once front clearance recovers (`stop_dist + 0.25 m`), and times out back to `NORMAL` after `3.0 s`.
+- **Yaw alignment & stall recovery (`ALIGN_YAW` / `TURN_ASSIST`)**: Pivots in place to `goal_yaw` (capped at `min(max_w, 0.55)`), resets `angular.z` and `prev_cmd_w` after 12 stalled ticks (~`0.6 s` at 20 Hz) to prevent lockup, and assists when `|yaw_err| > 110°` or forward velocity stalls for ~`1.5 s`.
+- **Output guard & smoothing**: Rejects `NaN`/`Inf` model outputs (resets `hx` and stops) and rate-limits angular commands with `_smooth_w`.
+- **Logging & debug cloud**: Writes `goal_events_*.log` and `control_log_*.csv` (flushed every 20 rows, including pose and LiDAR JSON fields), and publishes `/lnn/lidar_sector_points` (`sensor_msgs/msg/PointCloud2`) for RViz inspection.
+
+### Parameters
+
 | Parameter | Default | Meaning |
 |---|---:|---|
 | `goal_tolerance` | `0.25` | Smoothed distance threshold (`m`) at which the controller latches `goal_reached` and stops |
+| `yaw_tolerance` | `0.25` | Allowed final heading error (`rad`) before stopping |
+| `yaw_kp` | `1.2` | Proportional gain for in-place yaw alignment |
+| `min_turn_w` | `0.15` | Minimum angular speed (`rad/s`) to overcome static friction |
 | `ckpt_path` | `<share>/models/cfc_autoncp_best.pt` | Path to the CfC checkpoint loaded at startup |
 | `control_hz` | `20.0` | Control loop and model inference frequency (`Hz`) |
 | `max_v` | `0.8` | Maximum linear velocity cap (`m/s`; adjust for Waffle) |
 | `max_w` | `1.0` | Maximum angular velocity cap (`rad/s`) |
 | `lidar_max_range` | `5.0` | LiDAR range clamp and 18-sector normalization scale (`m`) |
-| `stop_dist` | `0.22` | Minimum front-obstacle distance before `STOP_TURN` override (floored at `0.22 m` in envelope) |
+| `stop_dist` | `0.22` | Front-obstacle threshold (`m`) triggering `AVOID_TURN` (floored at `0.22 m`) |
 | `sensor_timeout` | `0.5` | Maximum allowed age (`s`) for `/scan` and `/odom` before stopping and resetting `hx` |
 | `cmd_frame_id` | `base_link` | Frame ID published in `TwistStamped` commands on `/cmd_vel` |
 | `fallback_goal_from_plan` | `true` | Use `/plan` final pose as `goal_xy` when `has_explicit_goal_pose` is `false` |
@@ -274,7 +310,7 @@ cp src/robot_lnn/runs/cfc_autoncp_best.pt \
 
 These are starting values, not safety guarantees. Test in simulation before using a physical robot.
 
-Topics
+### Topics
 
 * **Subscriptions**
   * `/scan` (`sensor_msgs/msg/LaserScan`)
@@ -284,8 +320,9 @@ Topics
   * `/plan` (`nav_msgs/msg/Path`) — updates `latest_plan`; updates `goal_xy` only when `fallback_goal_from_plan` is enabled and `has_explicit_goal_pose` is `false`
 * **Publications**
   * `/cmd_vel` (`geometry_msgs/msg/TwistStamped`)
+  * `/lnn/lidar_sector_points` (`sensor_msgs/msg/PointCloud2`) - testing only
 
-Run the collector
+### Run the collector
 
 ```bash
 ros2 run robot_lnn lnn_controller --ros-args \
