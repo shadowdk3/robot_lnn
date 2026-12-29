@@ -9,12 +9,16 @@ class EpisodeWindowDataset(Dataset):
 
     Each episode contains:
       X: (L, F) float32 -> per-step observations (e.g., dt, kinematics, sectors, goal features)
-      y: (L, 2) float32 -> [cmd_v, cmd_w] control targets
-
+      y: (L, O) float32 -> control targets
+  
     Returns windows of shape:
       x_win:  (T, F) float32  (input sequence window)
-      y_win:  (T, 2) float32  (sequence-to-sequence targets for CfC training)
-      y_last: (2,)   float32  (final-step target, if needed)
+      y_win:  (T, O) float32  (sequence-to-sequence targets for CfC training)
+      y_last: (O,)   float32  (final-step target, if needed)
+      
+    where:
+          F = in_features
+          O = out_features
     """
 
     def __init__(
@@ -22,6 +26,8 @@ class EpisodeWindowDataset(Dataset):
         episode_paths: list[Path],
         seq_len: int = 20,
         stride: int = 1,
+        in_features: int = 32,
+        out_features: int = 2,
     ) -> None:
         if seq_len < 1:
             raise ValueError("seq_len must be >= 1")
@@ -49,6 +55,24 @@ class EpisodeWindowDataset(Dataset):
                     f"Length mismatch in {path}: X has {x_arr.shape[0]} rows, y has {y_arr.shape[0]}"
                 )
                 
+            # Validate the expected number of input features and output targets.
+            if x_arr.shape[1] != in_features:
+                raise ValueError(
+                    f"Expected {in_features} input features in {path}; got {x_arr.shape[1]}"
+                )
+
+            if y_arr.shape[1] != out_features:
+                raise ValueError(
+                    f"Expected {out_features} output features in {path}; got {y_arr.shape[1]}"
+                )
+
+            # Reject invalid numerical values before creating tensors.
+            if not np.isfinite(x_arr).all():
+                raise ValueError(f"X contains NaN or Inf in {path}")
+
+            if not np.isfinite(y_arr).all():
+                raise ValueError(f"y contains NaN or Inf in {path}")
+                
             # Total number of timesteps in this episode
             ep_len = x_arr.shape[0]
             # Skip episodes shorter than one window so slicing stays within bounds.
@@ -65,6 +89,13 @@ class EpisodeWindowDataset(Dataset):
                 # Register valid window anchor
                 self.index_map.append((ep_idx, start))
 
+        # Ensure at least one valid sequence was generated.
+        if not self.index_map:
+            raise ValueError(
+                "No valid sequences generated. "
+                "Check episode lengths and seq_len."
+            )
+    
     def __len__(self) -> int:
         return len(self.index_map)
 

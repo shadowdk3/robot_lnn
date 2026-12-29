@@ -13,14 +13,19 @@ ROS 2 Nav2/LNN training-data collector.
    
 3. Run the collector:
    - ros2 run robot_lnn data_collector
-   
+   - Optional CSV export (disabled by default):
+     ros2 run robot_lnn data_collector --ros-args -p save_csv:=true
+     
 4. Send one or more Nav2 goals in RViz and let the collector record the episode
    (LiDAR sectors, odometry velocity, robot pose, goal pose, path lookahead points, 
    and Nav2 /cmd_vel targets).
    
 5. Press Ctrl+C in the collector terminal to stop and save the episode as
    [TARGET FOLDER]/ep_001.npz, ep_002.npz, and so on.
-
+   When `save_csv` is enabled, a matching ep_001.csv is also written (pose_x,
+   pose_y, pose_yaw, goal/sensor summaries, velocity commands, and f0..f31).
+   Separate .robot_pose.csv files are no longer generated.
+   
 Coordinate Framing: Map-frame /goal_pose and /plan points are transformed into 
 the robot's local frame before feature extraction and saving.
 
@@ -34,6 +39,14 @@ Input Feature Vector X (32 features):
     X[23:26] — 0.3m path point: [x, y, heading] in robot frame
     X[26:29] — 0.6m path point: [x, y, heading] in robot frame
     X[29:32] — 1.0m path point: [x, y, heading] in robot frame
+    
+Target Vector y (2 features):
+    y[0] — teacher linear velocity command (cmd_v)
+    y[1] — teacher angular velocity command (cmd_w)
+
+Saved Diagnostics in .npz:
+    pose_x, pose_y, pose_yaw — robot pose from /amcl_pose (not used for training)
+    timestamp — sampling timestamp in seconds
 """
 
 import math
@@ -50,6 +63,9 @@ from sensor_msgs.msg import LaserScan
 
 from scripts import utils
 import csv
+
+from rclpy.executors import MultiThreadedExecutor
+from .get_current_robot_pose import MapPoseQuatReader
 
 class ObstacleDataCollector(Node):
     """Collect 32-dim navigation features (X) and velocity targets (y) from Nav2."""
@@ -69,14 +85,16 @@ class ObstacleDataCollector(Node):
         self.declare_parameter("use_stamped_cmd_vel", True)
         self.declare_parameter("fallback_goal_from_plan", True)
         self.declare_parameter("log_every_n_steps", 100)
-
+        self.declare_parameter("save_csv", False)
+        
         cmd_vel_topic = str(self.get_parameter("cmd_vel_topic").value)
         use_stamped_cmd_vel = bool(self.get_parameter("use_stamped_cmd_vel").value)
         self.fallback_goal_from_plan = bool(
             self.get_parameter("fallback_goal_from_plan").value
         )
         self.log_every_n_steps = max(1, int(self.get_parameter("log_every_n_steps").value))
-
+        self.save_csv = bool(self.get_parameter("save_csv").value)
+        
         self.lidar_num_sectors = lidar_num_sectors      # number of lidar sector
         self.max_range = max_range                      # lidar max range
         self.goal_max_dist = goal_max_dist
@@ -101,25 +119,39 @@ class ObstacleDataCollector(Node):
         self.samples_X: list[np.ndarray] = []
         self.samples_y: list[np.ndarray] = []
         
+        # Diagnostic data (not used for model training)
+        self.samples_pose_x = []
+        self.samples_pose_y = []
+        self.samples_pose_yaw = []
+        self.samples_timestamp = []
+
         # Initialize CSV output and header.
-        out_npz = Path(self.save_path)
-        out_npz.parent.mkdir(parents=True, exist_ok=True)
-        self.csv_path = out_npz.with_suffix(".csv")
-        self._csv_file = open(self.csv_path, "w", newline="", encoding="utf-8")
-        self._csv_writer = csv.writer(self._csv_file)
+        self.out_npz = Path(self.save_path)
+        self.out_npz.parent.mkdir(parents=True, exist_ok=True)
         
-        feature_headers = [f"f{i}" for i in range(32)]
-        self._csv_writer.writerow([
-            "stamp_sec",
-            "dt",
-            "goal_dist_m",
-            "front_min_m",
-            "curr_v",
-            "curr_w",
-            "cmd_v",
-            "cmd_w",
-            *feature_headers,
-        ])
+        self.csv_path = self.out_npz.with_suffix(".csv")
+        self._csv_file = None
+        self._csv_writer = None
+        
+        if self.save_csv:
+            self._csv_file = open(self.csv_path, "w", newline="", encoding="utf-8")
+            self._csv_writer = csv.writer(self._csv_file)
+            
+            feature_headers = [f"f{i}" for i in range(32)]
+            self._csv_writer.writerow([
+                "stamp_sec",
+                "dt",
+                "pose_x",
+                "pose_y",
+                "pose_yaw",
+                "goal_dist_m",
+                "front_min_m",
+                "curr_v",
+                "curr_w",
+                "cmd_v",
+                "cmd_w",
+                *feature_headers,
+            ])
 
         # Subscriptions
         self.create_subscription(LaserScan, "/scan", self.scan_cb, 10)
@@ -284,7 +316,7 @@ class ObstacleDataCollector(Node):
             return
         
         # compute human-readable metrics for CSV logging
-        rx, ry, _ = self.robot_pose
+        rx, ry, ryaw = self.robot_pose
         gx, gy, _ = self.goal_xy
         goal_dist_m = math.hypot(gx - rx, gy - ry)
 
@@ -292,28 +324,41 @@ class ObstacleDataCollector(Node):
         front_min_m = float(np.min(self.latest_sectors) * self.max_range)
         feat_values = [f"{float(v):.6f}" for v in feat]
         
-        # Record in csv for visual data.
         stamp_sec = now.nanoseconds * 1e-9
-        self._csv_writer.writerow([
-            f"{stamp_sec:.6f}",
-            f"{dt:.6f}",
-            f"{goal_dist_m:.4f}",
-            f"{front_min_m:.4f}",
-            f"{self.curr_v:.4f}",
-            f"{self.curr_w:.4f}",
-            f"{self.cmd_v:.4f}",
-            f"{self.cmd_w:.4f}",
-            *feat_values,
-        ])
+        
+        if self._csv_writer is not None:
+            # Record in csv for visual data.
+            self._csv_writer.writerow([
+                f"{stamp_sec:.6f}",
+                f"{dt:.6f}",
+                f"{rx:.6f}",
+                f"{ry:.6f}",
+                f"{ryaw:.6f}",
+                f"{goal_dist_m:.4f}",
+                f"{front_min_m:.4f}",
+                f"{self.curr_v:.4f}",
+                f"{self.curr_w:.4f}",
+                f"{self.cmd_v:.4f}",
+                f"{self.cmd_w:.4f}",
+                *feat_values,
+            ])
 
         # Append sample to in-memory episode buffers.
         self.samples_X.append(feat)
         self.samples_y.append(target)
 
+        # Record robot pose for diagnostics only (not used for training).
+        self.samples_pose_x.append(rx)
+        self.samples_pose_y.append(ry)
+        self.samples_pose_yaw.append(ryaw)
+
+        # Timestamp of this sampling tick (seconds).
+        self.samples_timestamp.append(stamp_sec)
+
         count = len(self.samples_X)
         
         # Flush CSV periodically (~1s at 20 Hz) to reduce data loss on abrupt exit.
-        if count % 20 == 0:
+        if self._csv_file is not None and count % 20 == 0:
             self._csv_file.flush()
 
         # Log detailed state and progress periodically.
@@ -354,15 +399,35 @@ class ObstacleDataCollector(Node):
         
         X = np.stack(self.samples_X, axis=0)
         y = np.stack(self.samples_y, axis=0)
-        Path(self.save_path).parent.mkdir(parents=True, exist_ok=True)
-        np.savez(self.save_path, X=X, y=y)
         
-        # get csv save path
-        out_npz = Path(self.save_path)
-        out_npz.parent.mkdir(parents=True, exist_ok=True)
+        # convert robot pose x, y, pose_yaw, but not for training
+        pose_x = np.asarray(self.samples_pose_x, dtype=np.float32)
+        pose_y = np.asarray(self.samples_pose_y, dtype=np.float32)
+        pose_yaw = np.asarray(self.samples_pose_yaw, dtype=np.float32)
+        timestamp = np.asarray(self.samples_timestamp, dtype=np.float64)
 
-        self.get_logger().info(f"Saved {len(X)} steps to {out_npz} and {self.csv_path}")
+        assert len(X) == len(y)
+        assert len(X) == len(pose_x)
+        assert len(X) == len(pose_y)
+        assert len(X) == len(pose_yaw)
+        assert len(X) == len(timestamp)
 
+        Path(self.save_path).parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            self.save_path, 
+            X=X, 
+            y=y,
+            pose_x=pose_x,
+            pose_y=pose_y,
+            pose_yaw=pose_yaw,
+            timestamp=timestamp,
+        )
+        
+        if self.save_csv:
+            self.get_logger().info(f"Saved {len(X)} steps to {self.out_npz} and {self.csv_path}")
+        else:
+            self.get_logger().info(f"Saved {len(X)} steps to {self.out_npz} (CSV disabled)")
+        
 def get_next_episode_index(record_dir: Path, prefix: str = "ep_") -> int:
     """Return the next sequential episode index based on existing .npz files."""
     pattern = re.compile(rf"^{re.escape(prefix)}(\d+)\.npz$")
@@ -405,18 +470,22 @@ def main(args=None):
 
     record_dir = utils.get_package_folder("robot_lnn", "record_data", create=True)
     next_idx, next_save_path = build_next_episode_path(record_dir)
-
+    
     node = ObstacleDataCollector(save_path=str(next_save_path))
+
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
 
     inspect_ep001_format(record_dir, logger=node.get_logger())
     node.get_logger().info(f"Next episode index: {next_idx} -> saving to {next_save_path}")
 
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
         node.save()
+        executor.shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -1,19 +1,20 @@
-from typing import Protocol
-import torch.nn as nn
 from ncps.torch import CfC
 from ncps.wirings import AutoNCP
+
 import torch
+import torch.nn as nn
+
 from pathlib import Path
 from dataclasses import asdict, is_dataclass
 from typing import Any, Protocol
 
 class CfCModelConfig(Protocol):
-    in_features: int            # Number of input values per time step, default 21
+    in_features: int            # Number of input values per time step, default 32
     out_features: int           # Number of final control outputs, default 2, cmd_v, cmd_w
     cfc_units: int              # Number of internal CfC units
     cfc_output_units: int       # Number of values emitted from the CfC sequence module
     cfc_sparsity: float         # Controls how sparsely neurons are connected
-                                # A value of 0.5 means roughly half of the possible neuron connections are skippe
+                                # A value of 0.5 means roughly half of the possible neuron connections are skipped.
 
 # Creates a PyTorch neural-network model
 class ObstacleCfCModel(nn.Module):
@@ -74,7 +75,7 @@ class ObstacleCfCModel(nn.Module):
     # hx: previous internal state
     def forward(
         self, x: torch.Tensor, hx: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, Any]:
         """
         1. x enters the CfC network
         2. The network processes all sequence steps
@@ -103,7 +104,7 @@ class ObstacleCfCModel(nn.Module):
         # next_hx = updated liquid-network state
         return cmd_seq, next_hx
     
-def _config_from_ckpt(raw_cfg: Any) -> CfCModelConfig:
+def _config_from_ckpt(raw_cfg: Any) -> Any:
     """Support checkpoints saved with either a TrainConfig instance or a plain dict."""
     if isinstance(raw_cfg, dict):
         from types import SimpleNamespace
@@ -112,7 +113,11 @@ def _config_from_ckpt(raw_cfg: Any) -> CfCModelConfig:
     return raw_cfg
 
 def load_model(ckpt_path: Path, device: torch.device) -> tuple[ObstacleCfCModel, object]:
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    ckpt = torch.load(
+        ckpt_path, 
+        map_location=device, 
+        weights_only=False
+    )
     raw_cfg = ckpt["config"]
     cfg = _config_from_ckpt(raw_cfg)
     model = ObstacleCfCModel(cfg).to(device)

@@ -1,9 +1,10 @@
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
 from geometry_msgs.msg import TwistStamped, PoseWithCovarianceStamped, PoseStamped
 from nav_msgs.msg import Odometry, Path as NavPath
-import math
+from sensor_msgs_py import point_cloud2
+from std_msgs.msg import Header
 
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
@@ -12,6 +13,8 @@ import torch
 import numpy as np
 import sys 
 import csv
+import math
+
 from datetime import datetime
 from collections import deque
 
@@ -23,6 +26,9 @@ setattr(sys.modules["__main__"], "TrainConfig", TrainConfig)
 from scripts.model import ObstacleCfCModel, load_model
 from scripts import utils
 
+from time import perf_counter
+import json
+        
 SCRIPTS_DIR = Path(__file__).resolve().parent
 PKG_DIR = SCRIPTS_DIR.parent
 
@@ -48,13 +54,28 @@ class LNNController(Node):
         feature_headers = [f"f{i}" for i in range(32)]
         self._csv_writer.writerow([
             "stamp_sec",
+            "predict_time_ms",
             "dt",
+            "robot_x",
+            "robot_y",
+            "robot_yaw",
+            "goal_x",
+            "goal_y",
+            "goal_yaw",
+            "lidar_angle_min",
+            "lidar_angle_max",
+            "lidar_angle_increment",
+            "lidar_range_min",
+            "lidar_range_max",
+            "lidar_range_count",
+            "lidar_ranges_json",
             "goal_dist_m",
             "front_min_m",
             "curr_v",
             "curr_w",
             "raw_v",
             "raw_w",
+            "cmd_mode",
             "cmd_v",
             "cmd_w",
             *feature_headers,
@@ -108,11 +129,35 @@ class LNNController(Node):
         self.aligning_yaw = False                                                                   # Latch indicating distance is met and robot is pivoting in place.
         self.goal_dist_hist: deque[float] = deque(maxlen=5)                                         # ~0.25 s window at 20 Hz; smooths goal distance against AMCL jitter.
         self.low_v_steps: int = 0                                                                   # Counts consecutive ticks where raw_v <= 0.02 (model stalls or refuses forward motion).
+
+        # Obstacle avoidance state.
+        self.avoid_state = "NORMAL"
+        self.avoid_direction = 0.0
+        self.avoid_start_time = None
         
+        self._csv_rows_since_flush = 0
+
+        self.prev_cmd_w: float = 0.0
+        self.align_stall_ticks: int = 0
+        self.last_align_yaw: float | None = None
+
+        def _cfg_get(cfg, key, default):
+            if isinstance(cfg, dict):
+                return cfg.get(key, default)
+            return getattr(cfg, key, default)
+
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model, self.ckpt_cfg = load_model(ckpt_path, self.device)
-        self.in_features = int(getattr(self.ckpt_cfg, "in_features", 32))           # 32-feature
-        
+        self.in_features = int(_cfg_get(self.ckpt_cfg, "in_features", 32))          # 32-feature
+        self.out_features = int(_cfg_get(self.ckpt_cfg, "out_features", 2))
+
+        if self.in_features != 32 or self.out_features != 2:
+            raise ValueError(
+                f"Checkpoint dimension mismatch: "
+                f"in_features={self.in_features}, "
+                f"out_features={self.out_features}; expected 32 and 2."
+            )
+    
         self.hx: torch.Tensor | None = None                         # Recurrent hidden state of the CfC network; None resets memory.
         self.latest_scan: LaserScan | None = None                   # Most recent /scan message.
         self.latest_odom: Odometry | None = None                    # Most recent /odom message.
@@ -134,6 +179,13 @@ class LNNController(Node):
         self.create_subscription(NavPath, "/plan", self.plan_cb, 10)
         
         self.cmd_pub = self.create_publisher(TwistStamped, "/cmd_vel", 10)
+        
+        # lidar point test
+        self.sector_points_pub = self.create_publisher(
+            PointCloud2,
+            "/lnn/lidar_sector_points",
+            10
+        )
         
         self.timer = self.create_timer(1.0 / self.control_hz, self._control_loop)
         
@@ -226,6 +278,10 @@ class LNNController(Node):
                 text = f"[New goal set][{source}]: {self.goal_xy}"
             )  # Logs only real goal changes instead of repeated /plan refreshes.
             
+            self.prev_cmd_w = 0.0
+            self.align_stall_ticks = 0
+            self.last_align_yaw = None
+
     def plan_cb(self, msg: NavPath) -> None:
         """Handles Nav2 path updates on /plan."""
         if len(msg.poses) < 2:
@@ -269,8 +325,44 @@ class LNNController(Node):
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self.cmd_frame_id
         self.cmd_pub.publish(msg)
+        
+    # check lidar scan points
+    def _publish_sector_points(
+        self,
+        sector_mins: np.ndarray,
+        scan: LaserScan
+    ) -> None:
+
+        points = []
+
+        num_sectors = len(sector_mins)
+        sector_size = len(scan.ranges) / num_sectors
+
+        for i, distance in enumerate(sector_mins):
+
+            # Calculate the center index of this sector
+            center_index = int((i + 0.5) * sector_size)
+
+            # Calculate the corresponding LiDAR angle
+            angle = scan.angle_min + center_index * scan.angle_increment
+
+            # Convert polar coordinates to Cartesian coordinates
+            x = distance * math.cos(angle)
+            y = distance * math.sin(angle)
+
+            if i >= 8:
+                points.append((x, y, 0.0))
+
+        header = Header()
+        header.stamp = self.get_clock().now().to_msg()
+        header.frame_id = scan.header.frame_id
+
+        cloud = point_cloud2.create_cloud_xyz32(header, points)
+
+        self.sector_points_pub.publish(cloud)
     
     def _extract_18_sectors(self, scan: LaserScan) -> tuple[np.ndarray, float]:
+        
         """Convert 360-deg LaserScan into 18 normalized sectors matching your training pipeline."""
         # Converts scan ranges to float32 NumPy array.
         ranges = np.asarray(scan.ranges, dtype=np.float32)
@@ -289,11 +381,39 @@ class LNNController(Node):
         # Conservative per-sector obstacle distance.
         sector_mins = np.array([float(np.min(b)) for b in bins], dtype=np.float32)
 
+        # Estimate available space on the left and right sides.
+        left_clearance = float(np.mean(sector_mins[3:7]))
+        right_clearance = float(np.mean(sector_mins[11:15]))
+
+        # Find the minimum obstacle distance on each side.
+        left_min = float(np.min(sector_mins[3:7]))
+        right_min = float(np.min(sector_mins[11:15]))
+
         # Front sectors (adjust indices if your 0-deg index is front vs rear)
         front_min = float(np.min(np.concatenate([sector_mins[:2], sector_mins[-2:]])))
         # Normalizes sectors to [0, 1] for model input.
         norm_sectors = sector_mins / self.lidar_max_range
-        return norm_sectors, front_min
+        
+        self._log_goal_event(
+            text=(
+                f"angle_min={scan.angle_min:.4f}, "
+                f"angle_max={scan.angle_max:.4f}, "
+                f"angle_increment={scan.angle_increment:.6f}, "
+                f"range_min={scan.range_min:.3f}, "
+                f"range_max={scan.range_max:.3f}, "
+                f"lidar_max_range={self.lidar_max_range:.3f},"
+                f"left={left_clearance:.2f}m, "
+                f"right={right_clearance:.2f}m, "
+                f"left_min={left_min:.2f}m, "
+                f"right_min={right_min:.2f}m, "
+            ),
+            throttle_duration_sec=1.0,
+        )
+        
+        # check lidar points
+        # self._publish_sector_points(sector_mins, scan)
+
+        return norm_sectors, front_min, left_min, right_min
     
     def _build_32d_features(
         self, dt: float, curr_v: float, curr_w: float, norm_sectors: np.ndarray
@@ -338,6 +458,37 @@ class LNNController(Node):
             axis=0,
         )
         
+    def _select_avoid_direction(
+        self,
+        left_min_m: float,
+        right_min_m: float,
+        goal_bearing: float,
+    ) -> float:
+        """Select the safer turning direction based on LiDAR clearance."""
+
+        # Require minimum clearance before selecting a turning direction.
+        min_clearance = 0.35
+
+        left_safe = left_min_m > min_clearance
+        right_safe = right_min_m > min_clearance
+
+        if left_safe and right_safe:
+            # Choose the side with more available clearance.
+            return 1.0 if left_min_m >= right_min_m else -1.0
+
+        if left_safe:
+            return 1.0
+
+        if right_safe:
+            return -1.0
+
+        # Neither side is sufficiently clear.
+        # Use goal bearing only as a fallback preference.
+        if abs(goal_bearing) > 0.05:
+            return 1.0 if goal_bearing > 0 else -1.0
+
+        return 0.0
+
     @torch.no_grad()
     def _control_loop(self) -> None:
         """Main 20 Hz control tick: validate inputs -> check goal -> infer -> shield -> log/publish."""
@@ -444,7 +595,7 @@ class LNNController(Node):
 
         curr_v = float(self.latest_odom.twist.twist.linear.x)
         curr_w = float(self.latest_odom.twist.twist.angular.z)
-        norm_sectors, front_min_m = self._extract_18_sectors(self.latest_scan)
+        norm_sectors, front_min_m, left_min_m, right_min_m = self._extract_18_sectors(self.latest_scan)
 
         feat = self._build_32d_features(dt, curr_v, curr_w, norm_sectors)
         if feat is None or feat.shape[0] != self.in_features or not np.isfinite(feat).all():
@@ -452,11 +603,29 @@ class LNNController(Node):
                 text = f"Invalid feature vector; skipping step.",
                 level = "WARN",
             )
+            self.hx = None
+            self._publish_stop()
             return
 
         # 5. Run CfC model inference.
         x_tensor = torch.from_numpy(feat).view(1, 1, self.in_features).to(self.device)
+        predict_start = perf_counter()
         pred, self.hx = self.model(x_tensor, self.hx)
+        predict_time_ms = (perf_counter() - predict_start) * 1000.0
+        
+        # Guard against non-finite model outputs before publishing velocity commands:
+        # - torch.isfinite(pred).all(): verify all predicted values are finite.
+        # - On NaN/Inf: discard the prediction, clear CfC hidden state (self.hx = None)
+        #   to prevent error propagation, and immediately halt the robot.
+        if not torch.isfinite(pred).all():
+            self._log_goal_event(
+                text="Invalid model output (NaN/Inf); stopping and resetting CfC state.",
+                level="ERROR",
+            )
+            self.hx = None
+            self._publish_stop()
+            return
+
         raw_v = float(pred[0, -1, 0].item())
         raw_w = float(pred[0, -1, 1].item())
 
@@ -470,6 +639,16 @@ class LNNController(Node):
         slowdown_dist = max(float(getattr(self, "slowdown_dist", 0.45)), stop_dist + 0.15)
         near_goal_band = max(goal_tolerance + 0.20, 0.45)
         min_approach_v = 0.07
+        dt_safe = max(float(dt), 1e-3)
+        
+        prev_cmd_w = float(getattr(self, "prev_cmd_w", 0.0))
+        align_stall_ticks = int(getattr(self, "align_stall_ticks", 0))
+        last_align_yaw = getattr(self, "last_align_yaw", None)
+        
+        def _smooth_w(target_w: float, alpha: float = 0.40, max_dw_per_s: float = 2.0) -> float:
+            blended = alpha * target_w + (1.0 - alpha) * prev_cmd_w
+            max_step = max_dw_per_s * dt_safe
+            return float(np.clip(blended, prev_cmd_w - max_step, prev_cmd_w + max_step))
         
         # Output velocity message.
         cmd = TwistStamped()
@@ -485,21 +664,120 @@ class LNNController(Node):
                 # Triggered after ~1.5 s of near-zero model forward velocity.
             )
         )
-                    
-        if front_min_m < stop_dist:
-            # Emergency front-obstacle override: stop advancing and pivot.
-            mode = "STOP_TURN"
-            cmd.twist.linear.x = 0.0
-            turn_w = raw_w if abs(raw_w) > 0.35 else 0.60
-            cmd.twist.angular.z = float(np.clip(turn_w, -self.max_w, self.max_w))
+                
+        # Trigger obstacle avoidance and latch the turning direction.
+        goal_bearing = float(feat[22]) * math.pi
+
+        if self.avoid_state == "NORMAL" and front_min_m < stop_dist:
+            self.avoid_direction = self._select_avoid_direction(
+                left_min_m,
+                right_min_m,
+                goal_bearing,
+            )
+
+            if self.avoid_direction != 0.0:
+                self.avoid_state = "TURN"
+                self.avoid_start_time = now
+                self.align_stall_ticks = 0
+                self.last_align_yaw = None
+                
+                self._log_goal_event(
+                    text=(
+                        f"[AVOID START] direction={self.avoid_direction:+.0f}, "
+                        f"front={front_min_m:.2f}m, "
+                        f"left={left_min_m:.2f}m, "
+                        f"right={right_min_m:.2f}m"
+                    )
+                )
+            else:
+                self._log_goal_event(
+                    text="[AVOID BLOCKED] Neither side has sufficient clearance.",
+                    level="WARN",
+                    throttle_duration_sec=1.0,
+                )
+        if self.avoid_state == "TURN":
+            mode = "AVOID_TURN"
+
+            # Calculate elapsed time since avoidance started.
+            turn_elapsed = (
+                (now - self.avoid_start_time).nanoseconds * 1e-9
+                if self.avoid_start_time is not None
+                else 0.0
+            )
+
+            # Exit TURN when the front path is sufficiently clear.
+            if front_min_m > (stop_dist + 0.25):
+                self.avoid_state = "AVOID"
+                self._log_goal_event(
+                    text=f"[AVOID TURN COMPLETE] front={front_min_m:.2f}m"
+                )
+
+            # Prevent indefinite rotation.
+            elif turn_elapsed > 3.0:
+                self.avoid_state = "NORMAL"
+                self.avoid_direction = 0.0
+                self.avoid_start_time = None
+
+                self._log_goal_event(
+                    text="[AVOID TIMEOUT] Resetting avoidance state.",
+                    level="WARN",
+                )
+
+            if self.avoid_state == "TURN":
+                cmd.twist.linear.x = 0.0
+                target_w = float(np.clip(self.avoid_direction * 0.40, -self.max_w, self.max_w))
+                cmd.twist.angular.z = _smooth_w(target_w, alpha=0.6, max_dw_per_s=3.5)
+            else:
+                cmd.twist.linear.x = 0.0
+                cmd.twist.angular.z = 0.0
             
-        elif getattr(self, "aligning_yaw", False) or large_yaw_stuck:
-            mode = "TURN_ASSIST" if large_yaw_stuck and not self.aligning_yaw else "ALIGN_YAW"
-            w_cmd = yaw_kp * yaw_err
-            if abs(w_cmd) < min_turn_w:
-                w_cmd = math.copysign(min_turn_w, w_cmd)    # Applies floor angular speed to overcome friction/deadband.
+        elif getattr(self, "aligning_yaw", False):
+            mode = "ALIGN_YAW"
             cmd.twist.linear.x = 0.0
-            cmd.twist.angular.z = float(np.clip(w_cmd, -self.max_w, self.max_w))
+
+            if abs(yaw_err) <= yaw_tolerance:
+                self.goal_reached = True
+                self.aligning_yaw = False
+                self.has_explicit_goal_pose = False
+                self.align_stall_ticks = 0
+                self.last_align_yaw = None
+                cmd.twist.angular.z = 0.0
+            else:
+                max_align_w = min(self.max_w, 0.55)
+                w_cmd = float(np.clip(yaw_kp * yaw_err, -max_align_w, max_align_w))
+                if abs(w_cmd) < min_turn_w:
+                    w_cmd = math.copysign(min_turn_w, yaw_err)
+
+                if last_align_yaw is not None:
+                    dyaw = abs(math.atan2(math.sin(ryaw - last_align_yaw), math.cos(ryaw - last_align_yaw)))
+                    if dyaw < math.radians(0.5) and abs(w_cmd) > 0.05:
+                        align_stall_ticks += 1
+                    else:
+                        align_stall_ticks = 0
+                last_align_yaw = ryaw
+                self.align_stall_ticks = align_stall_ticks
+                self.last_align_yaw = last_align_yaw
+
+                if align_stall_ticks >= 12:  # ~0.6s @ 20Hz
+                    self._log_goal_event(
+                        text="ALIGN_YAW stall detected: robot_yaw not updating; check odom/AMCL/cmd_vel",
+                        level="WARN",
+                        throttle_duration_sec=1.0,
+                    )
+                    self.align_stall_ticks = 0
+                    self.last_align_yaw = None
+                    cmd.twist.angular.z = 0.0
+                    self.prev_cmd_w = 0.0  
+                else:
+                    cmd.twist.angular.z = _smooth_w(w_cmd, alpha=0.40, max_dw_per_s=2.0)
+
+        elif large_yaw_stuck:
+            mode = "TURN_ASSIST"
+            cmd.twist.linear.x = 0.0
+            w_cmd = float(np.clip(yaw_kp * yaw_err, -self.max_w, self.max_w))
+            if abs(yaw_err) > yaw_tolerance and abs(w_cmd) < min_turn_w:
+                w_cmd = math.copysign(min_turn_w, yaw_err)
+            cmd.twist.angular.z = _smooth_w(w_cmd, alpha=0.45, max_dw_per_s=2.5)
             
         elif front_min_m < slowdown_dist:
             # Proportional slowdown zone ahead of an obstacle.
@@ -529,20 +807,48 @@ class LNNController(Node):
                     
         stamp_sec = now.nanoseconds * 1e-9
         feat_values = [f"{float(v):.6f}" for v in feat]
+        
+        lidar = self.latest_scan
+        lidar_ranges_json = json.dumps([
+            float(v) if math.isfinite(float(v)) else None
+            for v in lidar.ranges
+        ])
+
         self._csv_writer.writerow([
             f"{stamp_sec:.6f}",
+            f"{predict_time_ms:.3f}",
             f"{dt:.6f}",
+            f"{rx:.4f}",
+            f"{ry:.4f}",
+            f"{ryaw:.4f}",
+            f"{gx:.4f}",
+            f"{gy:.4f}",
+            f"{gyaw:.4f}",
+            f"{lidar.angle_min:.6f}",
+            f"{lidar.angle_max:.6f}",
+            f"{lidar.angle_increment:.6f}",
+            f"{lidar.range_min:.4f}",
+            f"{lidar.range_max:.4f}",
+            len(lidar.ranges),
+            lidar_ranges_json,
             f"{goal_dist_m:.4f}",
             f"{front_min_m:.4f}",
             f"{curr_v:.4f}",
             f"{curr_w:.4f}",
             f"{raw_v:.4f}",
             f"{raw_w:.4f}",
+            mode,
             f"{cmd.twist.linear.x:.4f}",
             f"{cmd.twist.angular.z:.4f}",
             *feat_values,
         ])
     
+        self._csv_rows_since_flush += 1
+        if self._csv_rows_since_flush >= 20:
+            self._csv_file.flush()
+            self._csv_rows_since_flush = 0
+        self.prev_cmd_w = float(cmd.twist.angular.z)
+        
         self.cmd_pub.publish(cmd)
         
     def destroy_node(self) -> None:
